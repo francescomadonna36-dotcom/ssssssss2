@@ -1,0 +1,154 @@
+STATO DELLA CORREZIONE DEL NOCLIP
+8 dicembre 2026
+
+L'attraversamento stabile dei muri e il mantenimento della posizione sui
+server online restano irrisolti. Questa build contiene una correzione locale
+del rilascio, con le precedenti modifiche allo scheletro e alla GUI.
+
+DIFETTO RIPRODOTTO E CORRETTO
+
+La fase di rilascio aggiungeva alla destinazione le differenze osservate
+nella memoria del gioco. Le correzioni all'indietro potevano cosi spostare
+anche la destinazione stessa verso la partenza.
+
+La destinazione al rilascio rimane ora l'ultimo punto richiesto. La fase locale
+ha il limite esplicito di un secondo. La rilettura di sei campioni uguali alle
+proprie scritture non viene piu interpretata come accettazione del movimento.
+Il log registra destinazione, posizione osservata e differenza alla fine
+della fase locale. Questo cambiamento non dimostra l'accettazione del server.
+
+VERIFICA
+
+Le nuove prove riproducono tre errori nella versione precedente.
+Dopo la correzione, la suite completa termina con zero errori.
+Il log della compilazione e quello dei controlli sono in verification/.
+
+E stata inoltre ispezionata la sessione attiva mediante letture del processo.
+Il transform visibile, la posizione replicata e il controller fisico sono
+oggetti distinti. Il modulo noclip modifica il transform locale.
+
+E stata individuata TeleportRequest nel modello privato del personaggio.
+Il formato e stato verificato nei metadati runtime. Una prova destinata allo
+stesso punto del personaggio e rimasta pendente per 350 ms ed e stata annullata.
+La successiva lettura ha confermato il ripristino dei campi della richiesta.
+Il metodo SetRequest e stato ispezionato e si limita a impostare argomenti e
+flag, senza un'altra chiamata necessaria per l'inoltro.
+
+Questo percorso non ha fornito un teletrasporto elaborato dal gioco nella
+sessione attuale. Le prove offline di scrittura delle coordinate non
+certificano il movimento del corpo fisico o l'accettazione del server.
+
+L'utente ha indicato di giocare soltanto su server online. Il codice disponibile
+non contiene un percorso verificato che realizzi l'attraversamento richiesto.
+Il video menzionato dall'utente resta da confrontare con questa versione.
+
+USO DEL PACCHETTO
+
+Estrarre lo ZIP e avviare num1-main/RobRunPort.exe per usare questa revisione
+locale. Per ricompilare usare build_port.bat. Per le verifiche simulate usare
+run_regression_tests.bat. La patch cumulativa e correzioni.patch.
+
+Il report precedente delle modifiche generali segue qui sotto. La descrizione
+aggiornata della fase di rilascio e quella riportata sopra.
+
+NUM1-MAIN AGGIORNATO
+8 dicembre 2026
+
+Estrarre lo ZIP e avviare num1-main/RobRunPort.exe.
+Il programma e ricompilato dai sorgenti inclusi. La scritta richiesta e rimossa.
+Il pacchetto contiene anche la patch cumulativa rispetto allo ZIP originale,
+i controlli offline riproducibili e i log in verification/.
+
+SCHELETRO E AGGIORNAMENTI
+
+- Cache delle pose ampliata da 96 slot al limite del roster di 320 player.
+  Un roster numeroso puo ora conservare tutte le pose tra aggiornamenti.
+- Verifica ripetuta dei TRS delle ossa effettivamente usate e dei loro antenati.
+  Una lettura cambiata viene ripetuta una volta. Se continua a cambiare o fallisce,
+  il campione viene rifiutato. Padding e slot di altri personaggi sono esclusi
+  dal confronto per evitare aggiornamenti artificiali.
+- Nuova verifica dei puntatori agli slot e dei parent dopo il campionamento.
+  Un cambiamento della gerarchia impedisce di pubblicare quella posa.
+- Durante una breve lettura incompleta della palette, viene conservato l'intero
+  scheletro precedente per un massimo di 100 ms. La radice misurata corrente
+  sposta insieme ossa, testa e skin. Questo evita il passaggio immediato alla
+  sola colonna. Il riuso non prolunga la vita della cache.
+- Salti simultanei superiori a 25 cm in almeno due punti tra testa, polsi e
+  caviglie vengono confermati per 16 ms. Il controllo usa coordinate relative
+  alla radice e non trattiene le traslazioni dell'intero player. Movimenti
+  piccoli e cambi di yaw superiori a 8 gradi passano immediatamente.
+- Un nuovo asset, una posa scaduta, un teletrasporto o un veicolo in movimento
+  invalidano il riuso incompatibile. Il controllo e dell'intera posa e non
+  ricompone rami corporei provenienti da aggiornamenti diversi.
+- Quaternioni validi normalizzati prima della ricostruzione delle matrici e
+  della catena di trasformazione, per evitare deformazioni da norma errata.
+- Conservate le correzioni precedenti alla camera corrente e alla traslazione
+  dei marker. Le pose misurate non ricevono un secondo spostamento di rete.
+
+NOCLIP
+
+- Corretto CharacterTransformModel, con XYZ float consecutivi a +0x10/+0x14/+0x18.
+  Il vecchio modulo interpretava queste coordinate come puntatori.
+- Gestione separata di TransformModel, con riferimenti FloatData per gli assi.
+  Le scritture raggiungono il payload e conservano i riferimenti agli oggetti.
+- Eliminata la scrittura secondaria che trattava il campo replicato _position
+  come una terna XYZ, senza un layout convalidato.
+- Il tasto configurato e tenuto premuto. F6 e il valore predefinito. Eliminata
+  la seconda gestione di F6 come toggle che disattivava il master al primo tick.
+- Una pressione mantenuta conserva l'ancora di movimento. Una nuova pressione
+  reimposta il timer, evitando un primo passo maggiore dopo una pausa.
+- WASD segue la camera, Space/Ctrl usa la verticale del mondo, Shift accelera.
+  Le diagonali sono normalizzate. Il menu aperto o la perdita di focus fermano
+  anche la fase di assestamento dopo il rilascio.
+- Identita del player, transform, tipo dei dati e riferimenti ricontrollati
+  prima della scrittura. Errori di lettura o scrittura invalidano l'ancora.
+- Veicoli risolti tramite i dizionari e gli ID documentati dal progetto.
+  Viene mosso il loro pivot. La vecchia routine li trattava come liste e
+  sovrascriveva i riferimenti degli assi con valori double.
+- Worker avviato esplicitamente dopo l'inizializzazione dell'applicazione e
+  arrestato prima della chiusura del backend. Rimosso l'avvio dal costruttore CRT.
+- Lock statico inizializzato dal runtime, eliminata l'inizializzazione concorrente
+  della vecchia critical section.
+
+ALTRE MODIFICHE CONSERVATE
+
+- Gestione condivisa degli amici tra F2 e GUI, persistenza dei nomi e rispetto
+  delle esclusioni anche nelle copie della configurazione del puntamento.
+- Lettura del roster tramite l'adapter degli slot coerente con gli offset inclusi.
+- Ignore Knocked attivo fino alla scadenza del timer validato, incluso l'ultimo
+  secondo. Le posture basse da sole non vengono classificate come knockout.
+- Corretto il codice di uscita dello script di compilazione.
+
+VERIFICA
+
+- Build completa MSVC x64 con build_port.bat.
+- Suite eseguibile con run_regression_tests.bat, con memoria e input simulati.
+  Comprende 29 controlli del noclip, 21 delle letture/continuita delle pose,
+  9 della cache e del riuso completo, e i controlli preesistenti di filtri,
+  movimento, proiezione e sicurezza della gerarchia.
+- GUI caricata in Chrome headless a 1200x800 e 700x600. Testata anche la
+  selezione di un nuovo tasto noclip. Nessun errore JavaScript osservato.
+- Verificati corrispondenza tra menu incorporato e sorgente, assenza della
+  scritta rimossa nell'HTML e nell'eseguibile, contenuto e integrita dello ZIP.
+- Warning ereditato C4005 in gpu.cpp per _CRT_SECURE_NO_WARNINGS ridefinito.
+
+LIMITI DELLA VERIFICA
+
+Le prove sono offline. Non e stata eseguita una prova nel gioco con il driver.
+Lo screenshot mostra il difetto ma non permette di misurare la sequenza
+temporale degli aggiornamenti. I controlli coprono gli errori trovati nel
+sorgente, senza certificare l'assenza di tutti gli scatti nella partita reale.
+
+Il lettore esterno non rende atomica la memoria di Unity. Le riletture
+consecutive e la conferma temporale riducono le pose transitorie osservabili,
+mentre dati stabili ma semanticamente errati richiedono una verifica runtime.
+
+Il noclip modifica coordinate locali. L'attraversamento effettivo delle
+collisioni e l'accettazione della posizione da parte del server richiedono
+una prova in gioco e non sono dimostrati dai test simulati.
+
+Gli offset inclusi si riferiscono al build 27148287 e richiedono verifica
+su altri build. La lettura automatica del party resta da verificare nel gioco.
+Il precedente campo del clan a Data+0x38 e indicato come EOSProductUserId negli
+offset forniti. Il riconoscimento automatico del clan richiede dati aggiornati.
+I nomi amici conservano i limiti gia presenti, 64 nomi e 40 byte per nome.

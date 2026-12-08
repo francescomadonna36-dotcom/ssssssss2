@@ -1,0 +1,2531 @@
+diff --git a/aim_speed_test.c b/aim_speed_test.c
+--- a/aim_speed_test.c
++++ b/aim_speed_test.c
+@@ -8,6 +8,11 @@
+ #include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++/* Name persistence is exercised by alignment_filter_test.c. This suite tests
++ * snapshot relationships and exclusions in the supplied BR_Config. */
++int hexa_friend_is(const RR_PLAYER* player) {
++    return player && (player->relationships & RR_REL_PARTY);
++}
+ /* Deterministic synthetic projection; never samples a game or generates input. */
+ int game_w2s(const RR_CAMERA* camera, const RR_V3* point, int width, int height, float* x, float* y) {
+     (void)camera;
+diff --git a/alignment_filter_test.c b/alignment_filter_test.c
+new file mode 100644
+--- /dev/null
++++ b/alignment_filter_test.c
+@@ -0,0 +1,173 @@
++/* Offline regression checks. br_data_path points only at the test directory. */
++#include "rr_draw.c"
++#include "rr_aim.h"
++#include "rr_target_state.h"
++
++static BR_Config config;
++static int failures, checks;
++/* Drawing backends are inert in these offline checks. */
++void gpu_pen(RGBA c, float width) { (void)c; (void)width; }
++void gpu_font(float size) { (void)size; }
++void gpu_mesh_flush(void) {}
++void r_line(float a, float b, float c, float d) { (void)a; (void)b; (void)c; (void)d; }
++void r_rect(float x, float y, float w, float h, RGBA c, float s) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)s; }
++void r_ellipse(float x, float y, float w, float h, RGBA c, float s) { (void)x; (void)y; (void)w; (void)h; (void)c; (void)s; }
++void r_fill_ellipse(float x, float y, float w, float h, RGBA c) { (void)x; (void)y; (void)w; (void)h; (void)c; }
++int r_fill_triangles(const float* xy, int n, const unsigned short* indices, int count, RGBA c) {
++    (void)xy; (void)n; (void)indices; (void)count; (void)c; return 0;
++}
++void r_text(float x, float y, const char* text, RGBA c, int flags) { (void)x; (void)y; (void)text; (void)c; (void)flags; }
++int br_config_save(void) { return 1; }
++void game_w2s_many(const RR_CAMERA* camera, const RR_V3* points, int n, int w, int h, float* xy) {
++    (void)camera; (void)points; (void)n; (void)w; (void)h; (void)xy;
++}
++int rr_los_check(RR_V3 start, RR_V3 end) { (void)start; (void)end; return RR_LOS_UNKNOWN; }
++int rr_icon_get(const char* key, const unsigned char** px) { (void)key; (void)px; return 0; }
++#define CHECK(condition, label) do { \
++    int passed = !!(condition); ++checks; failures += !passed; \
++    printf("[%s] %s\n", passed ? "PASS" : "FAIL", label); \
++} while (0)
++
++BR_Config* br_get(void) { return &config; }
++int br_data_path(wchar_t* path, size_t capacity, const wchar_t* filename) {
++    if (!GetCurrentDirectoryW((DWORD)capacity, path)) return 0;
++    if (wcscat_s(path, capacity, L"\\friend-test-data")) return 0;
++    if (!CreateDirectoryW(path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
++    return !wcscat_s(path, capacity, L"\\") && !wcscat_s(path, capacity, filename);
++}
++int game_w2s(const RR_CAMERA* camera, const RR_V3* point, int width, int height, float* x, float* y) {
++    (void)camera;
++    if (!isfinite(point->x) || !isfinite(point->y) || !isfinite(point->z)) return 0;
++    *x = width * .5f + point->x;
++    *y = height * .5f - point->y;
++    return 1;
++}
++
++enum { CHARACTER = 0x10000, STATE = 0x10400, KNOCKOUT = 0x10800,
++       WRAPPER = 0x10c00, DATA = 0x11000 };
++static uint8_t memory[0x1400];
++static int direct_data, fail_reads;
++static int state_read(uint64_t address, void* output, size_t size) {
++    if (fail_reads || address < CHARACTER || address - CHARACTER > sizeof(memory) ||
++        size > sizeof(memory) - (size_t)(address - CHARACTER)) return 0;
++    memcpy(output, memory + address - CHARACTER, size);
++    return 1;
++}
++static uint64_t state_pointer(uint64_t address) {
++    uint64_t value = 0;
++    state_read(address, &value, sizeof(value));
++    return value;
++}
++static void state_write(uint64_t address, const void* input, size_t size) {
++    memcpy(memory + address - CHARACTER, input, size);
++}
++static void state_edge(uint64_t address, uint64_t value) {
++    state_write(address, &value, sizeof(value));
++}
++static int state_type(uint64_t object, const char* type) {
++    const char* expected = object == CHARACTER ? "BattleCharacterModel" :
++        object == STATE ? "BattleCharacterStateModel" :
++        object == KNOCKOUT ? "KnockoutModel" :
++        object == WRAPPER ? "PrimitiveModel`1" :
++        object == DATA ? "LongData" : "";
++    return !strcmp(type, expected);
++}
++static int state_string(uint64_t address, char* output, size_t size) {
++    (void)address; (void)output; (void)size;
++    return 0;
++}
++static void test_knockout(void) {
++    const RR_TARGET_STATE_IO io = {state_pointer, state_type, state_read, state_string};
++    const int64_t now = 1800000000000LL;
++    state_edge(CHARACTER + RR_OFF_CHAR_STATE, STATE);
++    state_edge(STATE + 0x30, KNOCKOUT);
++    state_edge(KNOCKOUT + 0x10, WRAPPER);
++    state_edge(WRAPPER + 0x10, DATA);
++    int64_t end = now + 500;
++    state_write(DATA + 0x18, &end, sizeof(end));
++    RR_TARGET_STATE result = rr_target_state(CHARACTER, now, &io);
++    CHECK(result.down_known && result.down, "knockout remains active during its last 500 ms");
++    end = now + 1;
++    state_write(DATA + 0x18, &end, sizeof(end));
++    result = rr_target_state(CHARACTER, now, &io);
++    CHECK(result.down_known && result.down, "knockout remains active until the last millisecond");
++    end = now;
++    state_write(DATA + 0x18, &end, sizeof(end));
++    result = rr_target_state(CHARACTER, now, &io);
++    CHECK(result.down_known && !result.down, "expired knockout releases the filter");
++    end = now + 2000;
++    state_write(DATA + 0x18, &end, sizeof(end));
++    state_edge(KNOCKOUT + 0x10, DATA);
++    result = rr_target_state(CHARACTER, now, &io);
++    CHECK(result.down_known && result.down, "validated direct LongData layout is accepted");
++    fail_reads = 1;
++    result = rr_target_state(CHARACTER, now, &io);
++    CHECK(!result.down_known && !result.down, "failed state reads remain unknown");
++    fail_reads = 0;
++}
++
++static void test_friends_and_selection(void) {
++    static RR_PLAYER player;
++    RR_CAMERA camera = {0};
++    player.addr = 0x20000; player.id = 7; player.valid = 1; player.health = 100;
++    player.mesh_bones = 1; player.nbones = 1; player.bone_group[0] = 0;
++    player.bone[0][0] = 5; player.bone[0][1] = 1; player.bone[0][2] = 10;
++    strcpy_s(player.name, sizeof(player.name), "RegressionFriend");
++    camera.valid = 1;
++    config.aa_fov_px = 50; config.aa_ignore_knocked = 1;
++    hexa_friends_clear();
++    CHECK(rr_aim_pick(&player, 1, &camera, 1920, 1080, &config, 0, 0, NULL).player,
++          "eligible player is initially selectable");
++    CHECK(hexa_friend_set(&player, 1) && hexa_friend_is(&player), "GUI friend addition updates the shared name store");
++    CHECK(!rr_aim_pick(&player, 1, &camera, 1920, 1080, &config, player.addr, player.id, NULL).player,
++          "marking a friend releases a held target");
++    player.addr = 0x30000; player.id = 8;
++    CHECK(hexa_friend_is(&player), "friend remains excluded after model and entity ID change");
++    memset(g_friend_name, 0, sizeof(g_friend_name)); g_friend_loaded = 0;
++    CHECK(hexa_friend_is(&player), "persisted friend names reload from disk");
++    CHECK(hexa_friend_set(&player, 0) && !hexa_friend_is(&player), "removing a friend clears its saved name");
++    CHECK(hexa_friend_set(&player, 1), "friend can be marked again");
++    hexa_friends_clear();
++    memset(g_friend_name, 0, sizeof(g_friend_name)); g_friend_loaded = 0;
++    CHECK(!hexa_friend_is(&player), "clear removes both address and persisted name exclusions");
++    BR_Config copied = config;
++    br_friend_set(&copied, player.id, player.addr, 1);
++    CHECK(!rr_aim_pick(&player, 1, &camera, 1920, 1080, &copied, 0, 0, NULL).player,
++          "selection honors exclusions in the supplied configuration");
++    player.relationships = RR_REL_PARTY;
++    CHECK(!rr_aim_pick(&player, 1, &camera, 1920, 1080, &config, player.addr, player.id, NULL).player,
++          "party relationship releases a held target");
++    player.relationships = 0; player.down = 1;
++    CHECK(!rr_aim_pick(&player, 1, &camera, 1920, 1080, &config, player.addr, player.id, NULL).player,
++          "active knockout releases a held target");
++    config.aa_ignore_knocked = 0;
++    CHECK(rr_aim_pick(&player, 1, &camera, 1920, 1080, &config, 0, 0, NULL).player,
++          "disabling the knockout filter permits selection");
++    player.down = 0; player.head = player.pos;
++    CHECK(!rr_knocked(&player), "a low measured head alone does not classify a player as knocked");
++}
++
++static void test_live_visual_pose(void) {
++    static RR_PLAYER player;
++    player.addr = 0x40000; player.id = 9; player.cham_rig = 0x50000;
++    player.mesh_bones = player.cham_valid = 1; player.cham_sample_at = 100;
++    player.pos = (RR_V3){1, 0, 10}; player.head = (RR_V3){1, 1.8f, 10};
++    player.bone[0][0] = 1; player.bone[0][1] = 1.6f; player.bone[0][2] = 10;
++    (void)hexa_highlight_visual_pose(&player);
++    player.cham_sample_at = 108;
++    player.pos.x = 2; player.head.x = 2; player.bone[0][0] = 3;
++    player.cham_skin[RR_RIG_L_ARM_1_JNT][3] = 3;
++    const CHAM_VISUAL_POSE* pose = hexa_highlight_visual_pose(&player);
++    CHECK(pose->anchors[0].x == 2 && pose->anchors[1].x == 2 && pose->anchors[2].x == 3,
++          "box and skeleton anchors follow the current pose without blending lag");
++    CHECK(!memcmp(pose->skin, player.cham_skin, sizeof(pose->skin)),
++          "arm matrices retain the current measured transform");
++}
++
++int main(void) {
++    test_knockout();
++    test_friends_and_selection();
++    test_live_visual_pose();
++    printf("%d checks, %d failures\n", checks, failures);
++    return failures != 0;
++}
+diff --git a/build_port.bat b/build_port.bat
+--- a/build_port.bat
++++ b/build_port.bat
+@@ -89,7 +89,9 @@
+ echo.
+ echo BUILD_OK  -^>  RobRunPort.exe
+ pause
++exit /b 0
+ 
+ :fail
+ echo BUILD_FAIL
+-pause
+\ No newline at end of file
++pause
++exit /b 1
+diff --git a/menu.html b/menu.html
+--- a/menu.html
++++ b/menu.html
+@@ -651,7 +651,7 @@
+       <section id="noclip" role="tabpanel" aria-label="Noclip" hidden>
+         <div class="phead">
+           <h1>Noclip</h1>
+-          <p>Free movement through the world. Hold the bound key to fly; on release the position is held for a moment so the game takes it over instead of pulling you back.</p>
++          <p>Hold the bound key to move freely. Releasing it starts a short settling interval of up to one second.</p>
+         </div>
+         <div class="grid">
+           <article class="card">
+@@ -671,9 +671,8 @@
+               <div class="row" style="cursor:default"><span>Move<small>W A S D relative to the camera</small></span><kbd>W A S D</kbd></div>
+               <div class="row" style="cursor:default"><span>Vertical<small>Space rises, Ctrl descends</small></span><kbd>Space / Ctrl</kbd></div>
+               <div class="row" style="cursor:default"><span>Boost<small>Doubles the speed above</small></span><kbd>Shift</kbd></div>
+-              <div class="row" style="cursor:default"><span>Toggle<small>F6 works too while the bind is not held</small></span><kbd>F6</kbd></div>
+-            </div>
+-            <p>Walls and geometry are ignored because the character transform is written directly. The menu pauses the bind so the key capture cannot fight the movement.</p>
++            </div>
++            <p>Movement updates the local character or vehicle transform. Opening the menu pauses movement during key capture.</p>
+           </article>
+         </div>
+       </section>
+@@ -1209,4 +1208,4 @@
+ });
+ </script>
+ </body>
+-</html>
+\ No newline at end of file
++</html>
+diff --git a/noclip_regression_test.c b/noclip_regression_test.c
+new file mode 100644
+--- /dev/null
++++ b/noclip_regression_test.c
+@@ -0,0 +1,206 @@
++/* Synthetic memory and input only. No driver, game, or real keyboard access. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdio.h>
++#include <string.h>
++#include <math.h>
++
++static SHORT test_key(int key);
++static HWND test_foreground(void);
++static DWORD test_window_pid(HWND window, DWORD* pid);
++static BOOL test_counter(LARGE_INTEGER* value);
++static BOOL test_frequency(LARGE_INTEGER* value);
++static DWORD test_ticks(void);
++static void test_sleep(DWORD milliseconds);
++static DWORD test_temp(DWORD capacity, LPSTR path);
++#define GetAsyncKeyState test_key
++#define GetForegroundWindow test_foreground
++#define GetWindowThreadProcessId test_window_pid
++#define QueryPerformanceCounter test_counter
++#define QueryPerformanceFrequency test_frequency
++#define GetTickCount test_ticks
++#define Sleep test_sleep
++#define GetTempPathA test_temp
++#include "rr_noclip.c"
++
++enum { CHARACTER=0x10000, TRANSFORM=0x11000, BATTLE=0x12000, CAMERA=0x13000,
++       INVEH=0x14000, VEHID=0x15000, ENTITIES=0x16000, WORLD=0x17000,
++       DICTIONARY=0x18000, ROWS=0x19000, CAR=0x1a000, VEH_TRANSFORM=0x1b000,
++       FLOAT_X=0x1c000, FLOAT_Y=0x1d000, FLOAT_Z=0x1e000, NEW_TRANSFORM=0x1f000 };
++static unsigned char memory[0x11000];
++static BR_Config config;
++static uint64_t current_local = CHARACTER;
++static int keys[256], focused=1, ready=1, fail_read, fail_write, write_count, invalid_writes;
++static int checks, failures, worker_sleeps;
++static int64_t microseconds;
++static int unknown_layout;
++uint32_t g_rr_pid=123;
++
++#define CHECK(condition, label) do { \
++    int passed=!!(condition); ++checks; failures+=!passed; \
++    printf("[%s] %s\n",passed?"PASS":"FAIL",label); \
++} while(0)
++static void put(uint64_t address, const void* input, size_t size) {
++    memcpy(memory+address-CHARACTER,input,size);
++}
++static void edge(uint64_t address, uint64_t value) { put(address,&value,sizeof(value)); }
++static void number(uint64_t address, int32_t value) { put(address,&value,sizeof(value)); }
++static void scalar(uint64_t address, float value) { put(address,&value,sizeof(value)); }
++int rr_read(uint64_t address, void* output, size_t size) {
++    if(fail_read || address<CHARACTER || address-CHARACTER>sizeof(memory) ||
++       size>sizeof(memory)-(size_t)(address-CHARACTER))return 0;
++    memcpy(output,memory+address-CHARACTER,size);return 1;
++}
++int rr_write(uint64_t address,const void* input,size_t size) {
++    if(fail_write)return 0;
++    if(!((address==TRANSFORM+RR_OFF_CTM_X || address==NEW_TRANSFORM+RR_OFF_CTM_X) && size==12) &&
++       !((address==FLOAT_X+0x18 || address==FLOAT_Y+0x18 || address==FLOAT_Z+0x18) && size==4)) {
++        ++invalid_writes;return 0;
++    }
++    ++write_count;put(address,input,size);return 1;
++}
++uint64_t rr_u64(uint64_t address) { uint64_t value=0;rr_read(address,&value,8);return value; }
++int rr_drv_ready(void) { return ready; }
++uint64_t rr_local_player(void) { return current_local; }
++uint64_t game_battle_model(void) { return BATTLE; }
++int game_skin_roots(uint64_t* battle,uint64_t* updater) { (void)battle;(void)updater;return 0; }
++int game_entry_probe(uint64_t* world,uint64_t* battle,uint64_t* camera) {
++    if(world)*world=WORLD;if(battle)*battle=BATTLE;if(camera)*camera=CAMERA;return 1;
++}
++BR_Config* br_get(void) { return &config; }
++int u_is(uint64_t address,const char* type) {
++    const char* expected = address==CHARACTER?"BattleCharacterModel":
++        (address==TRANSFORM || address==NEW_TRANSFORM)?(unknown_layout?"Unsupported":"CharacterTransformModel"):
++        address==BATTLE?"BattleModel":address==CAMERA?"BattleCameraModel":
++        address==INVEH?"InVehicleModel":address==VEHID?"BattleEntityIdData":
++        address==ENTITIES?"BattleEntitiesModel":address==WORLD?"WorldEntitiesModel":
++        address==DICTIONARY?"Dictionary`2":address==CAR?"CarModel":
++        address==VEH_TRANSFORM?"TransformModel":
++        (address==FLOAT_X || address==FLOAT_Y || address==FLOAT_Z)?"FloatData":"";
++    return !strcmp(type,expected);
++}
++int u_dict(uint64_t dictionary,int* count,uint64_t* entries,int* stride) {
++    if(dictionary!=DICTIONARY)return 0;
++    *count=1;*entries=ROWS;*stride=0x18;return 1;
++}
++static SHORT test_key(int key) { return key>=0 && key<256 && keys[key]?(SHORT)0x8000:0; }
++static HWND test_foreground(void) { return focused?(HWND)1:NULL; }
++static DWORD test_window_pid(HWND window,DWORD* pid) { (void)window;*pid=g_rr_pid;return 1; }
++static BOOL test_counter(LARGE_INTEGER* value) { value->QuadPart=microseconds;return TRUE; }
++static BOOL test_frequency(LARGE_INTEGER* value) { value->QuadPart=1000000;return TRUE; }
++static DWORD test_ticks(void) { return (DWORD)(microseconds/1000); }
++static void test_sleep(DWORD milliseconds) {
++    microseconds+=(int64_t)milliseconds*1000;
++    if(++worker_sleeps>=3)InterlockedExchange(&g_nc_quit,1);
++}
++static DWORD test_temp(DWORD capacity,LPSTR path) { (void)capacity;(void)path;return 0; }
++
++static RR_V3 position(uint64_t transform) {
++    RR_V3 value={0};rr_read(transform+RR_OFF_CTM_X,&value,sizeof(value));return value;
++}
++static void reset(void) {
++    memset(memory,0,sizeof(memory));memset(&config,0,sizeof(config));memset(keys,0,sizeof(keys));
++    g_nc=(RR_NoclipCtx){.speed=6,.fast_mult=2};
++    g_nc_cam_ptr=0;g_nc_cam_at=0;current_local=CHARACTER;
++    focused=ready=1;fail_read=fail_write=unknown_layout=0;write_count=invalid_writes=0;
++    config.noclip_on=1;config.noclip_key=VK_F6;config.noclip_speed=6;
++    microseconds=1000000;worker_sleeps=0;
++    edge(CHARACTER+RR_OFF_CHAR_TRANSFORM,TRANSFORM);
++    edge(CHARACTER+RR_OFF_CHAR_REPL_TRANSFORM,ENTITIES);
++    edge(BATTLE+RR_OFF_BATTLE_CAMERA,CAMERA);
++    RR_V3 forward={0,0,1},right={1,0,0},up={0,1,0};
++    put(CAMERA+RR_OFF_CAM_FWD,&forward,sizeof(forward));
++    put(CAMERA+RR_OFF_CAM_RIGHT,&right,sizeof(right));
++    put(CAMERA+RR_OFF_CAM_UP,&up,sizeof(up));
++}
++static void step(void) {
++    microseconds+=16000;
++    rr_noclip_set_hold(true);
++    rr_noclip_tick(current_local,NULL,BATTLE);
++}
++
++static void test_movement(void) {
++    reset();keys[VK_F6]=keys['W']=1;step();
++    CHECK(config.noclip_on && rr_noclip_is_enabled(),"F6 hold keeps the GUI master switch enabled");
++    CHECK(write_count==1 && fabsf(position(TRANSFORM).z-.096f)<.00001f,"packed character coordinates receive one XYZ write");
++    CHECK(rr_u64(CHARACTER+RR_OFF_CHAR_REPL_TRANSFORM)==ENTITIES && !invalid_writes,
++          "replicated transform references and object headers are preserved");
++    RR_V3 original={0};put(TRANSFORM+RR_OFF_CTM_X,&original,sizeof(original));
++    step();
++    CHECK(position(TRANSFORM).z>.19f,"repeated hold calls preserve the accumulated movement anchor");
++    reset();keys['W']=keys['D']=1;step();RR_V3 diagonal=position(TRANSFORM);
++    CHECK(fabsf(sqrtf(diagonal.x*diagonal.x+diagonal.z*diagonal.z)-.096f)<.00001f,
++          "diagonal movement retains the configured speed");
++    reset();keys['W']=keys['S']=1;step();
++    CHECK(!write_count,"opposite movement keys cancel without writes");
++    reset();keys['W']=keys[VK_SHIFT]=1;step();
++    CHECK(fabsf(position(TRANSFORM).z-.192f)<.00001f,"Shift doubles movement speed");
++    reset();keys[VK_SPACE]=1;RR_V3 tilted={0,0,1};put(CAMERA+RR_OFF_CAM_UP,&tilted,sizeof(tilted));step();
++    CHECK(position(TRANSFORM).y>.09f && position(TRANSFORM).z==0,"Space rises along world vertical despite camera tilt");
++    reset();keys[VK_CONTROL]=1;step();
++    CHECK(position(TRANSFORM).y<-.09f,"Ctrl descends along world vertical");
++}
++
++static void test_gating_and_failures(void) {
++    reset();keys['W']=1;focused=0;step();CHECK(!write_count && !rr_noclip_is_working(),"focus loss suppresses movement writes");
++    reset();keys['W']=1;config.menu_open=1;step();CHECK(!write_count,"open menu suppresses movement writes");
++    reset();keys['W']=1;config.noclip_on=0;step();CHECK(!write_count,"disabled master suppresses movement writes");
++    reset();keys['W']=1;ready=0;step();CHECK(!write_count && !g_nc.has_anchor,"driver failure discards the movement anchor");
++    reset();keys['W']=1;fail_read=1;step();CHECK(!write_count,"failed reads suppress movement writes");
++    reset();keys['W']=1;fail_write=1;step();CHECK(!rr_noclip_is_working() && !g_nc.has_anchor,"failed writes reset state and report failure");
++    reset();keys['W']=1;unknown_layout=1;step();CHECK(!write_count,"unknown transform classes are rejected");
++    reset();keys['W']=1;scalar(TRANSFORM+RR_OFF_CTM_X,NAN);step();CHECK(!write_count,"nonfinite coordinates are rejected");
++    reset();keys['W']=1;RR_V3 zero={0};put(CAMERA+RR_OFF_CAM_FWD,&zero,sizeof(zero));step();
++    CHECK(!write_count,"invalid camera basis does not freeze or move the player");
++    reset();keys['W']=1;step();edge(CHARACTER+RR_OFF_CHAR_TRANSFORM,NEW_TRANSFORM);
++    scalar(NEW_TRANSFORM+RR_OFF_CTM_X,100);step();
++    CHECK(position(NEW_TRANSFORM).x==100 && position(NEW_TRANSFORM).z<.1f,"replacement transform starts a fresh movement anchor");
++    reset();keys['W']=1;step();rr_noclip_set_hold(false);memset(keys,0,sizeof(keys));
++    for(int i=0;i<8;++i){microseconds+=16000;rr_noclip_tick(CHARACTER,NULL,BATTLE);}
++    CHECK(nc_settling(),"reading back our own writes does not prematurely acknowledge a release");
++    microseconds+=1100000;rr_noclip_tick(CHARACTER,NULL,BATTLE);
++    CHECK(!nc_settling() && !rr_noclip_is_working(),"local release writes stop after their explicit time bound");
++    reset();keys['W']=1;step();rr_noclip_set_hold(false);int before=write_count;focused=0;
++    rr_noclip_tick(CHARACTER,NULL,BATTLE);
++    CHECK(write_count==before && !nc_settling(),"focus loss also cancels release settling");
++}
++
++static void test_release_feedback(void) {
++    reset();keys['W']=1;step();
++    RR_V3 destination=position(TRANSFORM);
++    rr_noclip_set_hold(false);memset(keys,0,sizeof(keys));
++    for(int i=0;i<10;++i) {
++        RR_V3 overwritten=destination;overwritten.z-=.03f*(i+1);
++        put(TRANSFORM+RR_OFF_CTM_X,&overwritten,sizeof(overwritten));
++        microseconds+=16000;rr_noclip_tick(CHARACTER,NULL,BATTLE);
++    }
++    CHECK(nc_dist(g_nc.release_pos,destination)<.00001f,
++          "backward engine samples never replace the final local release target");
++    CHECK(nc_dist(position(TRANSFORM),destination)<.00001f,
++          "release-phase local writes use the final target throughout the bounded interval");
++}
++
++static void test_vehicle_layout(void) {
++    reset();edge(CHARACTER+RR_OFF_CHAR_INVEH,INVEH);edge(INVEH+RR_OFF_INVEH_ID,VEHID);number(VEHID+0x18,17);
++    edge(BATTLE+RR_OFF_BATTLE_ENTITIES,ENTITIES);edge(ENTITIES+RR_OFF_BATTLE_WORLD,WORLD);
++    edge(WORLD+RR_OFF_WEM_CARS,DICTIONARY);number(ROWS,1);number(ROWS+8,17);edge(ROWS+16,CAR);
++    number(CAR+RR_OFF_CAR_ID,17);edge(CAR+RR_OFF_CAR_TRANSFORM,VEH_TRANSFORM);
++    edge(VEH_TRANSFORM+RR_OFF_TRANSFORM_X,FLOAT_X);edge(VEH_TRANSFORM+RR_OFF_TRANSFORM_Y,FLOAT_Y);
++    edge(VEH_TRANSFORM+RR_OFF_TRANSFORM_Z,FLOAT_Z);scalar(FLOAT_X+0x18,30);
++    keys['W']=1;step();float z=0;rr_read(FLOAT_Z+0x18,&z,4);
++    CHECK(z>.09f && rr_u64(VEH_TRANSFORM+RR_OFF_TRANSFORM_X)==FLOAT_X &&
++          rr_u64(VEH_TRANSFORM+RR_OFF_TRANSFORM_Y)==FLOAT_Y && rr_u64(VEH_TRANSFORM+RR_OFF_TRANSFORM_Z)==FLOAT_Z,
++          "vehicle movement updates FloatData values while preserving all axis references");
++    CHECK(position(TRANSFORM).x==0 && !invalid_writes,"seated movement uses the vehicle pivot without overwriting the character transform");
++    NC_POSITION target;RR_V3 pos;CHECK(nc_position(VEH_TRANSFORM,&target,&pos),"vehicle FloatData layout is readable");
++    edge(VEH_TRANSFORM+RR_OFF_TRANSFORM_Z,FLOAT_X);
++    CHECK(!nc_write_position(&target,(RR_V3){1,2,3}),"changed axis references invalidate a previously resolved write target");
++}
++int main(void) {
++    test_movement();test_gating_and_failures();test_vehicle_layout();test_release_feedback();
++    reset();keys[VK_F6]=keys['W']=1;InterlockedExchange(&g_nc_quit,0);nc_worker(NULL);
++    CHECK(worker_sleeps==3 && config.noclip_on && write_count==3,
++          "actual worker loop processes F6 hold repeatedly without toggling its master off");
++    printf("%d noclip checks, %d failures\n",checks,failures);
++    return failures!=0;
++}
+diff --git a/pose_cache_test.c b/pose_cache_test.c
+new file mode 100644
+--- /dev/null
++++ b/pose_cache_test.c
+@@ -0,0 +1,40 @@
++/* Test the actual cache and complete-pose hold extracted from rr_game.c. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdio.h>
++#include <string.h>
++#include "rr_game.h"
++#include "rr_pose_rebase.h"
++#include "rr_pose_continuity.h"
++#include ".test-build/pose_runtime.c"
++static int checks,failures;
++#define CHECK(condition,label) do { int ok=!!(condition);++checks;failures+=!ok;printf("[%s] %s\n",ok?"PASS":"FAIL",label); } while(0)
++int main(void) {
++    CHECK(MOTION_SLOTS>=RR_MAX_PLAYERS,"motion cache accommodates the complete supported player roster");
++    for(int i=0;i<RR_MAX_PLAYERS;++i) {
++        MOTION* slot=hexa_find_motion_slot(0x10000+(uint64_t)i);
++        slot->ok=1;slot->t=100;slot->mesh_time=(DWORD)i+1;
++    }
++    int retained=0;
++    for(int i=0;i<RR_MAX_PLAYERS;++i) {
++        MOTION* slot=hexa_find_motion_slot(0x10000+(uint64_t)i);
++        retained+=slot->mesh_time==(DWORD)i+1;
++    }
++    CHECK(retained==RR_MAX_PLAYERS,"a second full roster pass does not evict live pose histories");
++    static MOTION saved;static RR_PLAYER player;
++    saved.mesh_valid=saved.mesh_full_rig=saved.mesh_cham_valid=1;
++    saved.mesh_nbones=RR_CHAM_BONES;saved.mesh_time=saved.cham_time=100;
++    saved.mesh_feet=(RR_V3){10,0,0};saved.mesh_top=(RR_V3){10,1.8f,0};saved.cham_root=0x20000;
++    for(int i=0;i<RR_CHAM_BONES;++i){saved.mesh_bone[i][0]=10;saved.cham_skin[i][3]=10;}
++    CHECK(hexa_hold_complete_pose(&saved,&player,(RR_V3){10.1f,0,0},116)&&player.full_rig&&player.cham_valid&&
++          player.nbones==RR_CHAM_BONES,"brief palette failure retains the complete skeleton and skin together");
++    CHECK(fabsf(player.bone[0][0]-10.1f)<.00001f&&fabsf(player.cham_skin[0][3]-10.1f)<.00001f&&
++          fabsf(player.head.x-10.1f)<.00001f,"retained joints, skin and head follow the freshly measured root");
++    CHECK(saved.mesh_time==100&&saved.cham_time==100,"retaining a pose does not renew its cache lifetime");
++    CHECK(hexa_hold_complete_pose(&saved,&player,(RR_V3){10.2f,0,0},150)&&fabsf(player.bone[0][0]-10.2f)<.00001f,
++          "repeated holds use the original sample without accumulating translation twice");
++    CHECK(!hexa_hold_complete_pose(&saved,&player,(RR_V3){10,0,0},200),"expired complete pose is never retained indefinitely");
++    CHECK(!hexa_hold_complete_pose(&saved,&player,(RR_V3){11,0,0},120),"teleport invalidates a retained pose");
++    player.inveh=1;CHECK(!hexa_hold_complete_pose(&saved,&player,(RR_V3){10,0,0},120),"moving seated poses cannot reuse an old world-space skeleton");
++    printf("%d pose cache checks, %d failures\n",checks,failures);return failures!=0;
++}
+diff --git a/pose_snapshot_test.c b/pose_snapshot_test.c
+new file mode 100644
+--- /dev/null
++++ b/pose_snapshot_test.c
+@@ -0,0 +1,61 @@
++#include <stdio.h>
++#include "rr_pose_snapshot.h"
++#include "rr_pose_continuity.h"
++static int checks, failures, reads, mode;
++static MESH_TRS remote[3];
++#define CHECK(condition,label) do { int ok=!!(condition);++checks;failures+=!ok;printf("[%s] %s\n",ok?"PASS":"FAIL",label); } while(0)
++static int read_pose(uint64_t address,void* output,size_t bytes) {
++    (void)address;++reads;
++    if(mode==3)return 0;
++    if(mode==1 && reads==1)remote[1].p[0]+=1;
++    if(mode==2)remote[1].p[0]+=1;
++    if(mode==4)remote[0].p[0]+=1;
++    if(mode==5)remote[1].p[3]+=1;
++    memcpy(output,remote,bytes);return 1;
++}
++static void reset(MESH_TRS* sample) {
++    memset(remote,0,sizeof(remote));reads=mode=0;
++    for(int i=0;i<3;++i){remote[i].q[3]=1;remote[i].s[0]=remote[i].s[1]=remote[i].s[2]=1;}
++    memcpy(sample,remote,sizeof(remote));
++}
++int main(void) {
++    MESH_TRS sample[3];uint8_t used[3]={0,1,1};
++    reset(sample);CHECK(rr_pose_read_stable(0,sample,3,used,read_pose)&&reads==1,"stable animation snapshot publishes immediately");
++    reset(sample);mode=1;
++    CHECK(rr_pose_read_stable(0,sample,3,used,read_pose)&&reads==2&&sample[1].p[0]==1,
++          "one animation boundary retries and publishes the complete newer sample");
++    reset(sample);mode=2;CHECK(!rr_pose_read_stable(0,sample,3,used,read_pose)&&reads==2,
++          "continually changing joints are rejected after a bounded retry");
++    reset(sample);mode=3;CHECK(!rr_pose_read_stable(0,sample,3,used,read_pose),"read failure never publishes a partial pose");
++    reset(sample);mode=4;CHECK(rr_pose_read_stable(0,sample,3,used,read_pose)&&reads==1,
++          "unrelated hierarchy slots do not invalidate this character's pose");
++    reset(sample);mode=5;CHECK(rr_pose_read_stable(0,sample,3,used,read_pose),"unused TRS padding does not cause artificial updates");
++    reset(sample);remote[1].q[3]=0;CHECK(!rr_pose_read_stable(0,sample,3,used,read_pose),"invalid joint quaternion is rejected");
++    reset(sample);remote[1].p[0]=NAN;CHECK(!rr_pose_read_stable(0,sample,3,used,read_pose),"nonfinite joint translation is rejected");
++    int parents[3]={-1,10,11},seeds[2]={12,-1};
++    CHECK(rr_pose_used_joints(parents,10,3,seeds,2,used)&&used[0]&&used[1]&&used[2],"joint verification includes every ancestor and accepts missing optional joints");
++    parents[0]=12;CHECK(!rr_pose_used_joints(parents,10,3,seeds,2,used),"cyclic hierarchy cannot enter the stable pose reader");
++    parents[0]=-1;seeds[0]=13;CHECK(!rr_pose_used_joints(parents,10,3,seeds,1,used),"joint outside the sampled span is rejected");
++
++    float old[RR_CHAM_BONES][3]={0},next[RR_CHAM_BONES][3]={0};
++    RR_POSE_CONFIRM state={0};RR_V3 root={0};
++    next[RR_RIG_L_ARM_3_JNT][0]=.8f;next[RR_RIG_R_ARM_3_JNT][0]=-.8f;
++    CHECK(rr_pose_reset_hold(&state,old,root,next,root,0,0,100,8),"simultaneous abrupt limb reset briefly retains a complete pose");
++    CHECK(!rr_pose_reset_hold(&state,old,root,old,root,0,0,108,16)&&!state.pending,"single-update reset disappears when the accepted pose returns");
++    CHECK(rr_pose_reset_hold(&state,old,root,next,root,0,0,200,8),"persistent new posture starts confirmation");
++    CHECK(!rr_pose_reset_hold(&state,old,root,next,root,0,0,216,24),"persistent posture is accepted after 16 ms without indefinite freezing");
++    memset(next,0,sizeof(next));
++    for(int i=0;i<RR_CHAM_BONES;++i)next[i][0]=10;
++    CHECK(!rr_pose_reset_hold(&state,old,root,next,(RR_V3){10,0,0},0,0,300,8),"whole-player translation remains immediate");
++    memset(next,0,sizeof(next));next[RR_RIG_L_ARM_3_JNT][0]=.1f;next[RR_RIG_R_ARM_3_JNT][0]=-.1f;
++    CHECK(!rr_pose_reset_hold(&state,old,root,next,root,0,0,310,8),"ordinary animation motion remains immediate");
++    next[RR_RIG_L_ARM_3_JNT][0]=.3f;next[RR_RIG_R_ARM_3_JNT][0]=-.3f;
++    CHECK(rr_pose_reset_hold(&state,old,root,next,root,0,0,315,8),"a 30 cm simultaneous arm reset is confirmed before display");
++    next[RR_RIG_L_ARM_3_JNT][0]=.8f;next[RR_RIG_R_ARM_3_JNT][0]=-.8f;
++    CHECK(!rr_pose_reset_hold(&state,old,root,next,root,0,30,320,8),"character turns are not mistaken for animation resets");
++    CHECK(!rr_pose_reset_hold(&state,old,root,next,root,0,0,330,100),"expired pose cannot suppress a new posture");
++    state=(RR_POSE_CONFIRM){0};
++    CHECK(rr_pose_reset_hold(&state,old,root,next,root,0,0,0xfffffff8u,8)&&
++          !rr_pose_reset_hold(&state,old,root,next,root,0,0,8,24),"confirmation expiry survives the millisecond clock wrapping");
++    printf("%d pose snapshot checks, %d failures\n",checks,failures);return failures!=0;
++}
+diff --git a/rr_aim.c b/rr_aim.c
+--- a/rr_aim.c
++++ b/rr_aim.c
+@@ -34,7 +34,7 @@
+              !strcmp(p->role, "citizen"))) continue;
+         /* Party members, marked friends and remembered names never become a
+          * target, whichever source recognised them. */
+-        if (hexa_friend_is(p)) continue;
++        if (br_friend_excluded(config, p->id, p->addr) || hexa_friend_is(p)) continue;
+         /* Clan members and police coworkers are always teammates. The same
+          * picker serves aim assist, triggerbot and silent aim, including locks. */
+         if (!rr_relationship_allowed(p->relationships, 0, 0)) continue;
+diff --git a/rr_draw.c b/rr_draw.c
+--- a/rr_draw.c
++++ b/rr_draw.c
+@@ -1,8 +1,8 @@
+ /* rr_draw.c - Render ROB RUN snapshots with the gpu.cpp drawing interface.
+  *
+  * The frame includes player labels, boxes, radar, world markers, vehicle hulls
+- * and a skinned reference body. Full-rig poses are filtered in world space
+- * before projection. When a rig is unavailable, estimated body points keep
++ * and a skinned reference body. Measured full-rig poses are projected directly
++ * in world space. When a rig is unavailable, estimated body points keep
+  * basic markers visible. rr_game.c supplies snapshots; this module draws them.
+  *
+  * Projection contract: game_w2s_many() leaves NAN for a point behind the near
+@@ -88,75 +88,52 @@
+     return 0;
+ }
+ 
+-/* Returns 1 when the name is now a friend, 0 when it was removed. */
+-static int hexa_friend_toggle_name(const char* name) {
+-    if (!name || !name[0]) return 0;
+-    for (int i = 0; i < HEXA_FRIEND_NAMES; ++i)
+-        if (g_friend_name[i][0] && !_stricmp(g_friend_name[i], name)) {
+-            g_friend_name[i][0] = 0;
+-            hexa_friend_save();
+-            return 0;
+-        }
+-    for (int i = 0; i < HEXA_FRIEND_NAMES; ++i)
+-        if (!g_friend_name[i][0]) {
+-            strncpy(g_friend_name[i], name, RR_NAME_MAX - 1);
+-            g_friend_name[i][RR_NAME_MAX - 1] = 0;
+-            hexa_friend_save();
+-            return 1;
+-        }
++/* Friend edits from the menu and F2 share the persistent name store. */
++static SRWLOCK g_friend_lock = SRWLOCK_INIT;
++
++int hexa_friend_set(const RR_PLAYER* p, int excluded) {
++    if (!p || p->id < 0 || !p->addr) return 0;
++    AcquireSRWLockExclusive(&g_friend_lock);
++    hexa_friend_load();
++    int slot = -1, free_slot = -1;
++    for (int i = 0; i < HEXA_FRIEND_NAMES; ++i) {
++        if (p->name[0] && !_stricmp(g_friend_name[i], p->name)) slot = i;
++        if (!g_friend_name[i][0] && free_slot < 0) free_slot = i;
++    }
++    if (excluded && p->name[0] && slot < 0 && free_slot < 0) {
++        ReleaseSRWLockExclusive(&g_friend_lock);
++        return 0;
++    }
++    if (!br_friend_set(br_get(), p->id, p->addr, excluded)) {
++        ReleaseSRWLockExclusive(&g_friend_lock);
++        return 0;
++    }
++    if (excluded && p->name[0]) {
++        if (slot < 0) slot = free_slot;
++        snprintf(g_friend_name[slot], RR_NAME_MAX, "%s", p->name);
++    } else if (slot >= 0) g_friend_name[slot][0] = 0;
++    hexa_friend_save();
++    ReleaseSRWLockExclusive(&g_friend_lock);
+     return 1;
++}
++
++void hexa_friends_clear(void) {
++    AcquireSRWLockExclusive(&g_friend_lock);
++    hexa_friend_load();
++    memset(g_friend_name, 0, sizeof(g_friend_name));
++    br_friends_clear(br_get());
++    hexa_friend_save();
++    ReleaseSRWLockExclusive(&g_friend_lock);
+ }
+ 
+ int hexa_friend_is(const RR_PLAYER* p) {
+     if (!p) return 0;
++    AcquireSRWLockExclusive(&g_friend_lock);
+     hexa_friend_load();
+-    if (p->relationships & RR_REL_PARTY) return 1;
+-    if (br_friend_excluded(br_get(), p->id, p->addr)) return 1;
+-    return hexa_friend_named(p->name);
+-}
+-
+-/* Camera delay stage. The game writes the camera once per rendered frame and
+- * presents afterwards, so the frame on screen carries the PREVIOUS distinct
+- * sample. Projecting with the newest value puts the overlay one frame ahead
+- * and every marker slides against a turn. Keep the previous distinct sample
+- * and use it while the camera is moving; once it has been still for longer
+- * than a frame, the current sample is what is displayed. */
+-static RR_CAMERA g_cam_prev, g_cam_last;
+-static int g_cam_have_prev, g_cam_have_last;
+-static uint32_t g_cam_changed_at;
+-
+-static int hexa_camera_same(const RR_CAMERA* a, const RR_CAMERA* b) {
+-    const float eps = 1e-7f;
+-    if (fabsf(a->pos.x - b->pos.x) > eps || fabsf(a->pos.y - b->pos.y) > eps ||
+-        fabsf(a->pos.z - b->pos.z) > eps) return 0;
+-    if (fabsf(a->fwd.x - b->fwd.x) > eps || fabsf(a->fwd.y - b->fwd.y) > eps ||
+-        fabsf(a->fwd.z - b->fwd.z) > eps) return 0;
+-    if (fabsf(a->up.x - b->up.x) > eps || fabsf(a->up.y - b->up.y) > eps ||
+-        fabsf(a->up.z - b->up.z) > eps) return 0;
+-    return fabsf(a->fov - b->fov) <= eps;
+-}
+-
+-void hexa_camera_delay_push(const RR_CAMERA* fresh) {
+-    if (!fresh || !fresh->valid) { g_cam_have_prev = g_cam_have_last = 0; return; }
+-    if (g_cam_have_last) {
+-        if (fresh->scene_epoch != g_cam_last.scene_epoch ||
+-            fresh->model_source != g_cam_last.model_source)
+-            g_cam_have_prev = 0;                       /* different scene: no history */
+-        else if (hexa_camera_same(fresh, &g_cam_last))
+-            return;                                    /* no new frame yet */
+-    }
+-    if (g_cam_have_last) { g_cam_prev = g_cam_last; g_cam_have_prev = 1; }
+-    g_cam_last = *fresh;
+-    g_cam_have_last = 1;
+-    g_cam_changed_at = timeGetTime();
+-}
+-
+-const RR_CAMERA* hexa_camera_delay_use(const RR_CAMERA* fresh) {
+-    /* 24 ms covers a frame at 41 fps and below; past that the view is still and
+-     * the current sample is already the displayed one. */
+-    if (!g_cam_have_prev || !fresh) return fresh;
+-    if (timeGetTime() - g_cam_changed_at > 24u) return fresh;
+-    return &g_cam_prev;
++    int result = (p->relationships & RR_REL_PARTY) ||
++        br_friend_excluded(br_get(), p->id, p->addr) || hexa_friend_named(p->name);
++    ReleaseSRWLockExclusive(&g_friend_lock);
++    return result;
+ }
+ 
+ static RGBA hexa_slot_color(int i) {
+@@ -261,7 +238,6 @@
+         if (g_cham_diag_enabled) ++g_cham_diag.repeated;
+         return previous;
+     }
+-    int reset = !same || elapsed >= 100 || dx*dx + dy*dy + dz*dz > 0.64f;
+     if (g_cham_diag_enabled) {
+         ++g_cham_diag.fresh;
+         int identity = previous->object == p->addr && previous->id == p->id && previous->rig == p->cham_rig;
+@@ -311,36 +287,8 @@
+         }
+         if (!identity) { previous->diag_have_delta=0; previous->diag_have_bone=0; previous->diag_shape_count=0; }
+     }
+-    /* Keep the filtered rig close to the current pose while damping small
+-     * animation jitter. A long filter makes moving targets visibly trail. */
+-    float blend = (float)elapsed / ((float)elapsed + 1.0f);
+-    if (reset) {
+-        memcpy(previous->skin, p->cham_skin, sizeof(previous->skin));
+-    } else {
+-        /* Carry the entire pose with the live root immediately. Filter only
+-         * the remaining bone motion so the body stays with the runner. */
+-        for (int bone = 0; bone < RR_CHAM_BONES; ++bone) {
+-            float* smoothed = previous->skin[bone];
+-            const float* live = p->cham_skin[bone];
+-            if(!isfinite(live[0]) || !isfinite(smoothed[0])) {
+-                memcpy(smoothed,live,sizeof(previous->skin[bone]));continue;
+-            }
+-            /* Keep the root and torso responsive; damp arm/hand jitter and
+-             * damp the legs separately while seated in a moving vehicle. */
+-            float bone_blend=blend;
+-            if (bone>=RR_RIG_L_ARM_0_JNT && bone<=RR_RIG_R_ARMTWIST_JNT)
+-                bone_blend=(float)elapsed/((float)elapsed+6.0f);
+-            else if (p->inveh && bone>=RR_RIG_L_LEG_1_JNT && bone<=RR_RIG_R_FOOT_2_JNT)
+-                bone_blend=(float)elapsed/((float)elapsed+4.0f);
+-            smoothed[3] += dx;
+-            smoothed[7] += dy;
+-            smoothed[11] += dz;
+-            for (int component = 0; component < 12; ++component)
+-                smoothed[component] += (live[component] - smoothed[component]) * bone_blend;
+-        }
+-    }
+-    /* Project markers from the same filtered world pose as the mesh. Keep
+-       camera motion immediate by applying this before screen projection. */
++    memcpy(previous->skin, p->cham_skin, sizeof(previous->skin));
++    /* Mesh, joints and labels use the same measured world pose. */
+     for (int i = 0; i < RR_MAX_BONES + 2; ++i) {
+         if (p->full_rig && i>=2) {
+             int bone=i-2;
+@@ -360,12 +308,7 @@
+         else if (i == 1) live = p->head;
+         else memcpy(&live, p->bone[i - 2], sizeof(live));
+         RR_V3* anchor = &previous->anchors[i];
+-        if (reset) *anchor = live;
+-        else {
+-            anchor->x += dx + (live.x - anchor->x - dx) * blend;
+-            anchor->y += dy + (live.y - anchor->y - dy) * blend;
+-            anchor->z += dz + (live.z - anchor->z - dz) * blend;
+-        }
++        *anchor = live;
+     }
+     previous->object = p->addr;
+     previous->id = p->id;
+@@ -587,37 +530,6 @@
+     return 0;
+ }
+ 
+-/* Screen cache. A paint that fails to project must not blank the ESP, so each
+- * entry keeps the last good box for its player for a few milliseconds. The
+- * stamp is only refreshed by a fresh projection, so a target that really left
+- * the view expires instead of sticking to the screen. */
+-typedef struct {
+-    uint64_t addr; int32_t id;
+-    int valid; uint32_t stamp;
+-    float fx, fy, hx, hy, bx, by, bw, bh;
+-} HEXA_SCREEN_CACHE;
+-static HEXA_SCREEN_CACHE g_screen[RR_MAX_PLAYERS];
+-#define HEXA_SCREEN_TTL_MS 10u
+-
+-static HEXA_SCREEN_CACHE* hexa_screen_slot(const RR_PLAYER* p, uint32_t now) {
+-    HEXA_SCREEN_CACHE* oldest = &g_screen[0];
+-    for (int i = 0; i < RR_MAX_PLAYERS; ++i) {
+-        HEXA_SCREEN_CACHE* c = &g_screen[i];
+-        if (c->addr == p->addr && c->id == p->id) return c;
+-        if (!c->addr) {
+-            memset(c, 0, sizeof(*c));
+-            c->addr = p->addr; c->id = p->id;
+-            return c;
+-        }
+-        if (now - c->stamp > now - oldest->stamp) oldest = c;
+-    }
+-    if (now - oldest->stamp > HEXA_SCREEN_TTL_MS) {
+-        memset(oldest, 0, sizeof(*oldest));
+-        oldest->addr = p->addr; oldest->id = p->id;
+-    }
+-    return oldest;
+-}
+-
+ /* F2 marks the player closest to the crosshair. No radius gate: a press must
+  * always do something, otherwise a missed aim looks like a broken switch. The
+  * name, id and object address are all stored, and the name list is mirrored to
+@@ -643,9 +555,7 @@
+     }
+     if (!best) return;
+     int excluded = !hexa_friend_is(best);
+-    hexa_friend_toggle_name(best->name);
+-    br_friend_set(b, best->id, best->addr, excluded);
+-    br_config_save();
++    if (hexa_friend_set(best, excluded)) br_config_save();
+ }
+ 
+ static int hexa_world_marker_visible(const RR_PLAYER* p, const BR_Config* b) {
+@@ -692,7 +602,6 @@
+         const RR_PLAYER* p = &arr[i];
+         if (!p->valid || p->local) continue;
+         if (!p->is_vehicle && !p->is_loot && !hexa_esp_player_allowed(p, b)) continue;
+-        if (!p->is_vehicle && !p->is_loot && b->aa_ignore_knocked && rr_knocked(p)) continue;
+         if (p->is_vehicle && (!b->radar_world || !b->show_vehicle_markers)) continue;
+         if (p->is_loot) {
+             if (!b->radar_world || !hexa_world_marker_visible(p, b)) continue;
+@@ -823,7 +732,6 @@
+                 (b->max_distance>0 && p->dist>(float)b->max_distance/100.0f)) continue;
+             if (p->is_vehicle) continue;
+             if (!hexa_esp_player_allowed(p, b)) continue;
+-            if (b->aa_ignore_knocked && rr_knocked(p)) continue;
+             if (!b->cham_on || !p->cham_valid || !rr_body_effects_visible(p)) continue;
+             if (b->cham_ignore_visible) {
+                 RR_V3 chest = {
+@@ -851,7 +759,6 @@
+                self->hidden_in_object ? "SELF: hiding object detected" : "SELF: no hiding object detected",
+                RRGB(227, 215, 252), RT_LEFT | RT_OUTLINE);
+     }
+-    uint32_t now = timeGetTime();
+     int drawn = 0;
+     for (int i = 0; i < n; i++) {
+         /* Apply the player drawing budget while walking the mixed snapshot. */
+@@ -859,7 +766,6 @@
+         const RR_PLAYER* p = &arr[i];
+         if (!p->valid || (p->local && !b->show_self)) continue;
+         if (!p->is_vehicle && !p->is_loot && !hexa_esp_player_allowed(p, b)) continue;
+-        if (!p->is_vehicle && !p->is_loot && b->aa_ignore_knocked && rr_knocked(p)) continue;
+         /* Menu settings are stored in centimetres; positions use metres. */
+         if (b->max_distance > 0 && p->dist > (float)b->max_distance / 100.0f) continue;
+ 
+@@ -919,8 +825,6 @@
+         int head_ok = isfinite(hx) && isfinite(hy);
+         int projected = feet_ok || head_ok;
+ 
+-        HEXA_SCREEN_CACHE* slot = hexa_screen_slot(p, now);
+-
+         /* A distant replicated player may occupy only a pixel or two. Draw a
+          * legible marker at an actually projected point, not a guessed
+          * location or a full-size body. This cannot reveal absent entities. */
+@@ -935,7 +839,6 @@
+                     gpu_font(11.0f);
+                     r_text(mx, my + 6.0f, meters, far_col, RT_CENTER | RT_OUTLINE);
+                 }
+-                slot->valid = 0;
+                 ++drawn;
+             }
+             continue;
+@@ -943,12 +846,7 @@
+ 
+         float bx, by, bw, bh, anchor_x;
+         if (!projected) {
+-            /* A dropped camera or snapshot tick reuses the last good screen box
+-             * for a few milliseconds instead of blinking the target out. The
+-             * stamp is left alone so the entry really expires. */
+-            if (!slot->valid || now - slot->stamp > HEXA_SCREEN_TTL_MS) continue;
+-            bx = slot->bx; by = slot->by; bw = slot->bw; bh = slot->bh;
+-            anchor_x = slot->fx;
++            continue;
+         } else {
+             /* Pixels per metre at this depth, used when only one endpoint
+              * projected. A close target then still gets a full-size box. */
+@@ -971,12 +869,10 @@
+             bw = bh * (p->inveh ? 1.30f : 0.52f);
+             bx = anchor_x - bw * 0.5f;
+             if (!isfinite(bx) || !isfinite(by) || !isfinite(bw) || !isfinite(bh) ||
+-                !isfinite(anchor_x)) { slot->valid = 0; continue; }
++                !isfinite(anchor_x)) { continue; }
+             if (bx + bw < -4.0f || bx > (float)vw + 4.0f ||
+-                by + bh < -4.0f || by > (float)vh + 4.0f) { slot->valid = 0; continue; }
+-            slot->fx = anchor_x; slot->fy = fy; slot->hx = hx; slot->hy = hy;
+-            slot->bx = bx; slot->by = by; slot->bw = bw; slot->bh = bh;
+-            slot->valid = 1; slot->stamp = now;
++                by + bh < -4.0f || by > (float)vh + 4.0f) { continue; }
++
+         }
+ 
+         RGBA col = hexa_player_color(p);
+diff --git a/rr_esp.c b/rr_esp.c
+--- a/rr_esp.c
++++ b/rr_esp.c
+@@ -42,6 +42,7 @@
+ #include "rr_draw.h"
+ #include "rr_aim.h"
+ #include "rr_weapon.h"
++#include "rr_noclip.h"
+ #include "rr_silent.h"
+ #include "rr_los.h"
+ #include "rr_find.h"
+@@ -101,15 +102,18 @@
+     return n;
+ }
+ int br_exclude_friend(int id, int excluded) {
+-    BR_Config* b = br_get();
+-    if (id == -1) { br_friends_clear(b); return 1; }
+-    if (!excluded) return br_friend_set(b, id, 0, 0);
+-    BR_PlayerEntry players[RR_MAX_PLAYERS];
+-    int n = br_player_list(players, RR_MAX_PLAYERS);
+-    for (int i = 0; i < n; ++i) if (players[i].id == id) {
+-        return br_friend_set(b, id, players[i].address, 1);
+-    }
+-    return 0;
++    if (id == -1) { hexa_friends_clear(); return 1; }
++    RR_PLAYER player = {0};
++    EnterCriticalSection(&g_cs);
++    for (int i = 0; i < g_nrender; ++i) {
++        const RR_PLAYER* p = &g_render[i];
++        if (p->valid && !p->local && !p->is_vehicle && !p->is_loot && p->id == id) {
++            player = *p;
++            break;
++        }
++    }
++    LeaveCriticalSection(&g_cs);
++    return hexa_friend_set(&player, excluded);
+ }
+ static DWORD     g_snapshot_at;
+ static volatile LONG g_repaint_pending;
+@@ -848,7 +852,7 @@
+                  * over, so the stale anchors must already be gone by then. */
+                 hexa_log_hotkey("target process lost - clearing anchors and re-attaching");
+                 game_reattach_reset();
+-                br_exclude_friend(-1, 0);
++                br_friends_clear(br_get());
+                 if (rr_attach(g_exe)) {
+                     hexa_log_hotkey("re-attached to pid %u", g_rr_pid);
+                     game_init();
+@@ -1247,9 +1251,6 @@
+                 timeGetTime() - paint_camera.sampled_at <= 60 &&
+                 game_refresh_render_camera(&paint_camera)) {
+                 game_refresh_render_positions(paint_players, paint_count, &paint_camera);
+-                /* Project for the frame the game is showing, not the next one. */
+-                hexa_camera_delay_push(&paint_camera);
+-                shown_camera = hexa_camera_delay_use(&paint_camera);
+             }
+             __try {
+                 gpu_begin();
+@@ -3179,6 +3180,7 @@
+     }
+     if (!mode_menu && !mode_demo) rr_silent_start();
+     if (!mode_menu && !mode_demo) rr_weapon_start();
++    if (!mode_menu && !mode_demo) rr_noclip_start();
+ 
+     MSG msg;
+     while (GetMessage(&msg, NULL, 0, 0)) {
+@@ -3188,6 +3190,7 @@
+     rr_diag("shutdown: message loop ended code=%ld", (long)msg.wParam);
+ 
+     InterlockedExchange(&g_quit, 1);
++    rr_noclip_stop();
+     rr_silent_stop();
+     rr_weapon_stop();
+     rr_skin_restore();
+diff --git a/rr_game.c b/rr_game.c
+--- a/rr_game.c
++++ b/rr_game.c
+@@ -29,7 +29,6 @@
+ #include "robrun_sdk_offsets.h"
+ #include "rr_cham_model.h"
+ #include "rr_rig_map.h"
+-#include "rr_pose_gate.h"
+ #include "rr_pose_rebase.h"
+ #include "rr_scene_guard.h"
+ #include "rr_ascii.h"
+@@ -37,8 +36,9 @@
+ #include "rr_reveal_patch.h"
+ #include "rr_target_state.h"
+ #include "rr_mesh_safety.h"
++#include "rr_pose_snapshot.h"
++#include "rr_pose_continuity.h"
+ static void hexa_update_inventory_reveal(void);
+-#include "rr_cham_coherence.h"
+ #include "rr_world_marker_select.h"
+ #include "rr_hiding.h"
+ 
+@@ -114,7 +114,6 @@
+ static volatile LONG g_party_count = -1; /* -1: party roster not validated */
+ static volatile LONG g_party_diag = 0;
+ 
+-typedef struct { float p[4], q[4], s[4]; } MESH_TRS;
+ typedef struct {
+     uint64_t obj, tr, skel;
+     RR_V3 hidden_pos;
+@@ -161,19 +160,12 @@
+     float    diag_rotation_history[3][8][4];
+     int      diag_rotation_count;
+     float    cham_yaw;
+-    unsigned cham_hold_since;
+-    int      cham_hold_pending;
+     RR_V3    mesh_origin;
+     float    mesh_bone[RR_MAX_BONES][3];
+     RR_V3    mesh_feet, mesh_top;
+-    RR_POSE_GATE arm_gate[2];
+-    RR_POSE_GATE torso_gate;
+-    RR_POSE_GATE head_gate;
+-    MESH_TRS torso_trs[4];
+-    MESH_TRS head_trs[RR_RIG_L_ARM_0_JNT-RR_RIG_M_HEAD_1_JNT];
+-    MESH_TRS arm_trs[RR_RIG_R_ARMTWIST_JNT-RR_RIG_L_ARM_0_JNT+1];
++    RR_POSE_CONFIRM pose_confirm;
+ } MOTION;
+-#define MOTION_SLOTS 96
++#define MOTION_SLOTS RR_MAX_PLAYERS
+ static MOTION g_motion[MOTION_SLOTS];
+ 
+ static MOTION* hexa_find_motion_slot(uint64_t obj) {
+@@ -1541,43 +1533,17 @@
+     if (!PL(battle) || rr_u64(battle + RR_OFF_BATTLE_WORLD) != g_world) {
+         InterlockedExchange(&g_party_diag, 2); return;
+     }
+-    uint64_t slots = rr_u64(battle + RR_OFF_BATTLE_SLOTS);
+-    uint64_t dict = PL(slots) ? rr_u64(slots + 0x18) : 0;
+-    int n = 0, stride = 0; uint64_t entries = 0;
+-    if (!u_dict(dict, &n, &entries, &stride) || n > 4096 || stride != 0x18) {
+-        InterlockedExchange(&g_party_diag, 3); return;
+-    }
+-    uint64_t array = rr_u64(dict + U_DICT_ENTRIES);
+-    int32_t capacity = PL(array) ? rr_i32(array + U_ARR_LEN) : 0;
+-    if (capacity < n || capacity > 8192) { InterlockedExchange(&g_party_diag, 3); return; }
+-    int active = 0;
+-    for (int base = 0; base < capacity && active < n; base += 64) {
+-        uint8_t rows[64 * 0x18];
+-        int batch = capacity - base < 64 ? capacity - base : 64;
+-        if (!rr_read(entries + (uint64_t)base * 0x18, rows, (size_t)batch * 0x18)) continue;
+-        for (int i = 0; i < batch && active < n; ++i) {
+-            const uint8_t* e = rows + (size_t)i * 0x18;
+-            int32_t hash, key; uint64_t slot;
+-            memcpy(&hash, e, 4); memcpy(&key, e + 8, 4);
+-            memcpy(&slot, e + 0x10, 8);
+-            if (hash < 0 || (hash == 0 && key == 0 && slot == 0)) continue;
+-            ++active;
+-            if (!PL(slot)) continue;
+-            int j; for (j = 0; j < count && stage[j].id != key; ++j) {}
+-            if (j == count) continue;
+-            uint64_t data = rr_u64(slot + 0x10);
+-            uint64_t idref = PL(data) ? rr_u64(data + 0x20) : 0;
+-            int32_t id = -1;
+-            if (!PL(idref) || !rr_read(idref + 0x18, &id, sizeof(id)) || id != key) continue;
+-            if (u_is(data, "BattleCharacterSlotData"))
+-                hexa_read_public_id(rr_u64(data + RR_OFF_SLOT_PUBLIC_ID), &stage[j].public_id);
+-            uint64_t ref = rr_u64(data + 0x30); /* BattleCharacterSlotData.Nickname */
+-            uint64_t str = PL(ref) ? rr_u64(ref + RR_OFF_REF_VALUE) : 0;
+-            if (PL(str)) u_string(str, stage[j].name, sizeof(stage[j].name));
+-            ref = rr_u64(data + 0x38); /* BattleCharacterSlotData.ClanTag */
+-            str = PL(ref) ? rr_u64(ref + RR_OFF_REF_VALUE) : 0;
+-            if (PL(str)) u_string(str, stage[j].clan_tag, sizeof(stage[j].clan_tag));
+-        }
++    /* The current slots map is keyed by slot descriptions. Reuse the
++     * validated adapter instead of interpreting its keys as entity IDs. */
++    RR_HIDE_SLOT slots[RR_MAX_PLAYERS];
++    int n = rr_hide_slots_read(battle, slots, RR_MAX_PLAYERS);
++    if (n < 0) { InterlockedExchange(&g_party_diag, 3); return; }
++    for (int i = 0; i < n; ++i) {
++        int j;
++        for (j = 0; j < count && stage[j].id != slots[i].id; ++j) {}
++        if (j == count) continue;
++        hexa_read_public_id(rr_u64(slots[i].data + RR_OFF_SLOT_PUBLIC_ID), &stage[j].public_id);
++        snprintf(stage[j].name, sizeof(stage[j].name), "%s", slots[i].name);
+     }
+     int64_t local_id = 0;
+     int local_seen = 0, any_public = 0;
+@@ -1649,7 +1615,7 @@
+             stage[j].mesh_h = hierarchy; memcpy(stage[j].mesh_idx, indices, sizeof(indices));
+             memcpy(stage[j].mesh_native,natives,sizeof(natives));
+             stage[j].mesh_view_at = GetTickCount();
+-            if ((br_get()->show_skeleton || br_get()->cham_on || br_get()->aa_on) && (!stage[j].local || br_get()->show_self)) {
++            if ((br_get()->show_skeleton || br_get()->cham_on || br_get()->aa_on || br_get()->sa_on || br_get()->aa_trigger) && (!stage[j].local || br_get()->show_self)) {
+                 const ENT_CACHE* old=NULL;
+                 for (int q=0;q<previous_count;++q)
+                     if (previous[q].obj==stage[j].obj && previous[q].mesh_h==hierarchy && previous[q].cham_ready) { old=&previous[q]; break; }
+@@ -2532,7 +2498,7 @@
+         const RR_PLAYER* p = &players[i];
+         if (!p->valid || p->local || p->is_vehicle || p->is_loot || p->inveh ||
+             p->hidden_in_object || !isfinite(p->dist) || p->dist > 150.0f ||
+-            !PL(p->render_transform)) continue;
++            !PL(p->render_transform) || p->mesh_bones || p->cham_valid) continue;
+         int place = 0;
+         while (place < nearest_count && p->dist >= players[nearest[place]].dist) ++place;
+         if (place >= 16) continue;
+@@ -2545,17 +2511,15 @@
+         RR_PLAYER* p = &players[nearest[k]];
+         RR_V3 latest, delta;
+         if (!rr_read(p->render_transform + RR_OFF_CTM_X, &latest, sizeof(latest)) ||
+-            !rr_pose_rebase_delta(latest, p->sampled_root, 0.5f, &delta)) continue;
++            !rr_pose_rebase_delta(latest, p->pos, 0.5f, &delta)) continue;
+         float distance2 = delta.x*delta.x + delta.y*delta.y + delta.z*delta.z;
+         if (distance2 < 0.000001f) continue;
+         p->pos.x += delta.x; p->pos.y += delta.y; p->pos.z += delta.z;
+         p->head.x += delta.x; p->head.y += delta.y; p->head.z += delta.z;
+-        if (p->mesh_bones && p->nbones > 0 && p->nbones <= RR_MAX_BONES)
++        /* Estimated joints share the replicated root. Measured rigs were
++         * excluded above because their world positions already include motion. */
++        if (p->nbones > 0 && p->nbones <= RR_MAX_BONES)
+             rr_pose_translate_bones(p->bone, p->nbones, delta);
+-        if (p->cham_valid) {
+-            rr_pose_translate_skin(p->cham_skin, RR_CHAM_BONES, delta);
+-            p->cham_sample_at = timeGetTime();
+-        }
+         p->sampled_root = latest;
+         float dx = p->pos.x-cam->pos.x, dy = p->pos.y-cam->pos.y, dz = p->pos.z-cam->pos.z;
+         p->dist = sqrtf(dx*dx+dy*dy+dz*dz);
+@@ -3350,6 +3314,10 @@
+         const MESH_TRS* m = &trs[parent];
+         float x=v.x*m->s[0], y=v.y*m->s[1], z=v.z*m->s[2];
+         float qx=m->q[0], qy=m->q[1], qz=m->q[2], qw=m->q[3];
++        float norm=qx*qx+qy*qy+qz*qz+qw*qw;
++        if (!isfinite(norm) || norm<.25f || norm>2.25f) return 0;
++        float inverse_norm=1.0f/sqrtf(norm);
++        qx*=inverse_norm; qy*=inverse_norm; qz*=inverse_norm; qw*=inverse_norm;
+         float tx=2*(qy*z-qz*y), ty=2*(qz*x-qx*z), tz=2*(qx*y-qy*x);
+         v.x=m->p[0]+x+qw*tx+(qy*tz-qz*ty);
+         v.y=m->p[1]+y+qw*ty+(qz*tx-qx*tz);
+@@ -3510,6 +3478,8 @@
+     float norm=x*x+y*y+z*z+w*w;
+     if (!isfinite(norm) || norm<0.25f || norm>2.25f || !isfinite(sx) || !isfinite(sy) || !isfinite(sz) ||
+         !isfinite(t->p[0]) || !isfinite(t->p[1]) || !isfinite(t->p[2])) return 0;
++    float inverse_norm = 1.0f / sqrtf(norm);
++    x *= inverse_norm; y *= inverse_norm; z *= inverse_norm; w *= inverse_norm;
+     m[0]=(1-2*(y*y+z*z))*sx; m[1]=2*(x*y-z*w)*sy; m[2]=2*(x*z+y*w)*sz; m[3]=t->p[0];
+     m[4]=2*(x*y+z*w)*sx; m[5]=(1-2*(x*x+z*z))*sy; m[6]=2*(y*z-x*w)*sz; m[7]=t->p[1];
+     m[8]=2*(x*z-y*w)*sx; m[9]=2*(y*z+x*w)*sy; m[10]=(1-2*(x*x+y*y))*sz; m[11]=t->p[2];
+@@ -3775,70 +3745,33 @@
+ }
+ 
+ 
+-static void hexa_filter_arm_branches(const ENT_CACHE* e,MOTION* motion,MESH_TRS* trs,int first,int count,
+-                                DWORD now) {
+-    if(!motion || !e->cham_ready)return;
+-    int reset=!motion->mesh_valid || motion->mesh_h!=e->mesh_h || motion->mesh_head!=e->mesh_native[0] ||
+-               motion->cham_root!=e->cham_native[0] || now-motion->mesh_time>=100;
+-    if (e->inveh) reset = 1; /* Do not freeze a seated root/branch behind its car. */
+-    const int chain_parents[4]={-1,0,1,2};
+-    MESH_TRS torso[4];float torso_q[4][4];int valid_torso=1;
+-    for(int b=0;b<4;++b) {
+-        int index=e->cham_idx[b]-first;
+-        if(index<0 || index>=count){valid_torso=0;break;}
+-        torso[b]=trs[index];memcpy(torso_q[b],torso[b].q,sizeof(torso_q[b]));
+-    }
+-    RR_V3 torso_tip;
+-    if(valid_torso && hexa_mesh_point(torso,chain_parents,4,3,&torso_tip)) {
+-        int hold=rr_pose_gate_hold(&motion->torso_gate,torso_q,4,&torso_tip.x,now,reset);
+-        for(int b=0;b<4;++b) {
+-            if(hold)trs[e->cham_idx[b]-first]=motion->torso_trs[b];
+-            else motion->torso_trs[b]=torso[b];
+-        }
+-    }
+-    /* Head rotation is outside the spine/neck chain. Hold its facial subtree
+-       with it, so the face never mixes a transient head with accepted bones. */
+-    int head_index=e->cham_idx[RR_RIG_M_HEAD_1_JNT]-first;
+-    if(head_index>=0 && head_index<count) {
+-        float head_q[4][4]={0};memcpy(head_q[0],trs[head_index].q,sizeof(head_q[0]));
+-        int hold=rr_pose_gate_hold(&motion->head_gate,head_q,1,trs[head_index].p,now,reset);
+-        for(int b=RR_RIG_M_HEAD_1_JNT;b<RR_RIG_L_ARM_0_JNT;++b) {
+-            int index=e->cham_idx[b]-first,saved=b-RR_RIG_M_HEAD_1_JNT;
+-            if(index<0 || index>=count)continue;
+-            if(hold)trs[index]=motion->head_trs[saved];
+-            else motion->head_trs[saved]=trs[index];
+-        }
+-    }
+-    const int starts[2]={RR_RIG_L_ARM_0_JNT,RR_RIG_R_ARM_0_JNT};
+-    const int ends[2]={RR_RIG_L_ARMTWIST_JNT,RR_RIG_R_ARMTWIST_JNT};
+-    for(int side=0;side<2;++side) {
+-        float q[4][4];MESH_TRS branch[4];int valid=1;
+-        for(int j=0;j<4;++j) {
+-            int index=e->cham_idx[starts[side]+j]-first;
+-            if(index<0 || index>=count) {valid=0;break;}
+-            memcpy(q[j],trs[index].q,sizeof(q[j]));
+-            branch[j]=trs[index];
+-        }
+-        if(!valid)continue;
+-        RR_V3 tip;
+-        if(!hexa_mesh_point(branch,chain_parents,4,3,&tip))continue;
+-        int hold=rr_pose_gate_hold(&motion->arm_gate[side],q,4,&tip.x,now,reset);
+-        for(int b=starts[side];b<=ends[side];++b) {
+-            int index=e->cham_idx[b]-first, saved=b-RR_RIG_L_ARM_0_JNT;
+-            if(index<0 || index>=count)continue;
+-            if(hold) trs[index]=motion->arm_trs[saved];
+-            else motion->arm_trs[saved]=trs[index];
+-        }
+-        if(hold && g_pose_diag_enabled)++g_pose_diag.arm_branch_holds[side];
+-    }
++/* Preserve one complete palette during a brief interrupted update. The freshly
++ * measured root carries every joint together, while cache age remains bounded. */
++static int hexa_hold_complete_pose(const MOTION* m, RR_PLAYER* p, RR_V3 root, DWORD now) {
++    RR_V3 delta;
++    if (p->inveh || !m->mesh_valid || !m->mesh_full_rig || m->mesh_nbones!=RR_CHAM_BONES ||
++        now-m->mesh_time>=100 || !rr_pose_rebase_delta(root,m->mesh_feet,0.5f,&delta)) return 0;
++    memcpy(p->bone,m->mesh_bone,sizeof(p->bone));
++    rr_pose_translate_bones(p->bone,RR_CHAM_BONES,delta);
++    memcpy(p->bone_group,m->mesh_group,sizeof(p->bone_group));
++    p->nbones=RR_CHAM_BONES; p->full_rig=1; p->mesh_bones=1; p->pose_reused=1;
++    p->pos=root;
++    p->head=(RR_V3){m->mesh_top.x+delta.x,m->mesh_top.y+delta.y,m->mesh_top.z+delta.z};
++    p->cham_valid=0;
++    if (m->mesh_cham_valid && m->cham_time==m->mesh_time) {
++        memcpy(p->cham_skin,m->cham_skin,sizeof(p->cham_skin));
++        rr_pose_translate_skin(p->cham_skin,RR_CHAM_BONES,delta);
++        p->cham_valid=1; p->cham_rig=m->cham_root; p->cham_sample_at=now;
++    }
++    return 1;
+ }
+ 
+ static int hexa_build_mesh_bones(const ENT_CACHE* e, RR_PLAYER* p, DWORD now) {
+     static int mesh_batch_state;
+     if (!PL(e->mesh_h)) return 0;
+-    int use_cache=(br_get()->show_skeleton || br_get()->cham_on || br_get()->aa_on) && !p->local;
++    int use_cache=(br_get()->show_skeleton || br_get()->cham_on || br_get()->aa_on || br_get()->sa_on || br_get()->aa_trigger) && !p->local;
+     MOTION* motion=use_cache ? hexa_find_motion_slot(e->obj) : NULL;
+-    RR_V3 origin=p->pos;
++    RR_V3 origin=p->sampled_root;
+     if (!p->inveh && motion && motion->mesh_valid && motion->mesh_h==e->mesh_h &&
+         motion->mesh_head==e->mesh_native[0] && motion->mesh_cham_ready==e->cham_ready &&
+         (!e->cham_ready || motion->cham_root==e->cham_native[0]) &&
+@@ -3862,15 +3795,15 @@
+     if (motion && (motion->mesh_h!=e->mesh_h || motion->mesh_head!=e->mesh_native[0])) {
+         motion->mesh_valid=0;
+         motion->mesh_cham_valid=0;
++        motion->pose_confirm.pending=0;
+         motion->diag_quat_count=0;
+         motion->diag_rotation_count=0;
+-        motion->cham_hold_pending=0;
+     }
+     if (motion && e->cham_ready && motion->cham_root!=e->cham_native[0]) {
+         motion->mesh_cham_valid=0;
++        motion->pose_confirm.pending=0;
+         motion->diag_quat_count=0;
+         motion->diag_rotation_count=0;
+-        motion->cham_hold_pending=0;
+     }
+     /* +0x10 is the allocated array size; +0x38 is a free-list index and can
+      * be smaller than a valid index or -1. Verify each slot's native pointer. */
+@@ -3907,7 +3840,7 @@
+     int seeds[5 + RR_CHAM_BONES], seed_count = 5;
+     memcpy(seeds, e->mesh_idx, sizeof(e->mesh_idx));
+     if (e->cham_ready) for (int b = 0; b < RR_CHAM_BONES; ++b)
+-        if (rr_cham_bones[b].required) seeds[seed_count++] = e->cham_idx[b];
++        seeds[seed_count++] = e->cham_idx[b];
+     if (!rr_mesh_span_covers(hierarchy, first, count, seeds, seed_count)) {
+         if (first != 0 || count != capacity) {
+             first = 0; count = capacity;
+@@ -3917,7 +3850,16 @@
+         }
+         /* Palette failure may degrade to the five measured anchors. */
+         if (!rr_mesh_span_covers(hierarchy, first, count, seeds, 5)) return 0;
+-    }
++        if (!rr_mesh_span_covers(hierarchy, first, count, seeds, seed_count)) seed_count=5;
++    }
++    uint8_t used[2048];
++    if (!rr_pose_used_joints(hierarchy,first,count,seeds,seed_count,used) ||
++        !rr_pose_read_stable(matrices+(uint64_t)first*sizeof(trs[0]),trs,count,used,hexa_read_mesh_array)) return 0;
++    int parents_after[2048]; uint64_t slots_after[2048];
++    if (!hexa_read_mesh_array(parents+(uint64_t)first*sizeof(hierarchy[0]),parents_after,count*sizeof(hierarchy[0])) ||
++        !hexa_read_mesh_array(pointers+(uint64_t)first*sizeof(slots[0]),slots_after,count*sizeof(slots[0]))) return 0;
++    for (int i=0;i<count;++i)
++        if (used[i] && (parents_after[i]!=hierarchy[i] || slots_after[i]!=slots[i])) return 0;
+     uint8_t header_after[0x28];
+     if (!rr_read(e->mesh_h+0x10, header_after, sizeof header_after) ||
+         memcmp(header, header_after, 4) ||
+@@ -3931,7 +3873,6 @@
+ #ifdef RR_CAPTURE_LOCAL
+     RR_CAPTURE_LOCAL(e,trs,first,count,now);
+ #endif
+-    hexa_filter_arm_branches(e,motion,trs,first,count,now);
+     for (int i = 0; i < 5; ++i) {
+         int index = e->mesh_idx[i] - first;
+         if (index < 0 || index >= count || !PL(e->mesh_native[i]) || slots[index] != e->mesh_native[i]) return 0;
+@@ -3953,13 +3894,12 @@
+     p->full_rig=0;
+     p->bone_group[0]=5; p->bone_group[1]=4; p->bone_group[2]=3; p->bone_group[3]=p->inveh ? -1 : 1;
+     p->mesh_bones=1;
+-    if (e->cham_ready && !hexa_build_highlight_skin(e,p,trs,hierarchy,slots,first,count)) {
+-        if (!p->inveh) {
+-            p->cham_valid=0; p->nbones=0; p->full_rig=0; p->mesh_bones=0;
+-            return 0; /* Preserve the existing standing-pose recovery policy. */
+-        }
+-        /* A missing palette joint must not discard the independently verified
+-         * live head/spine chain. No limb or seated pelvis estimate is drawn. */
++    int palette_ok=e->cham_ready && hexa_build_highlight_skin(e,p,trs,hierarchy,slots,first,count);
++    if (!palette_ok) {
++        if (motion && motion->mesh_h==e->mesh_h && motion->mesh_head==e->mesh_native[0] &&
++            (!e->cham_ready || motion->cham_root==e->cham_native[0]) &&
++            hexa_hold_complete_pose(motion,p,pt[4],now)) return 1;
++        /* Initial or expired palette: retain the independently measured chain. */
+         p->cham_valid=0; p->nbones=7; p->full_rig=0; p->mesh_bones=1;
+         for (int i = 0; i < 7; ++i) memcpy(p->bone[i], &chain[i], sizeof(chain[i]));
+         p->bone_group[0]=5; p->bone_group[1]=4; p->bone_group[2]=3;
+@@ -3968,10 +3908,15 @@
+     if (p->cham_valid) p->cham_sample_at=now;
+     int top_bone=isfinite(p->bone[RR_RIG_M_HEAD_2_JNT][0]) ? RR_RIG_M_HEAD_2_JNT : RR_RIG_M_HEAD_1_JNT;
+     RR_V3 top=p->full_rig ? (RR_V3){p->bone[top_bone][0],p->bone[top_bone][1],p->bone[top_bone][2]} : chain[6];
++    if (motion && p->full_rig && !p->inveh && !p->down && !p->dead && motion->mesh_full_rig &&
++        motion->mesh_valid && motion->mesh_h==e->mesh_h && motion->mesh_head==e->mesh_native[0] &&
++        motion->cham_root==e->cham_native[0] &&
++        rr_pose_reset_hold(&motion->pose_confirm,motion->mesh_bone,motion->mesh_feet,p->bone,pt[4],
++                           motion->cham_yaw,p->rot_yaw,now,now-motion->mesh_time) &&
++        hexa_hold_complete_pose(motion,p,pt[4],now)) return 1;
+     if (motion) {
+         if (p->cham_valid) {
+             float hx=origin.x-motion->cham_origin.x, hy=origin.y-motion->cham_origin.y, hz=origin.z-motion->cham_origin.z;
+-            if (hx*hx+hy*hy+hz*hz>.0225f) motion->cham_hold_pending=0;
+             if (g_pose_diag_enabled && !p->local) {
+                 if (p->inveh) {
+                     ++g_pose_diag.seated_samples;
+@@ -3990,15 +3935,6 @@
+                     if (sum>.16f) mask|=1<<b;
+                 }
+                 ++g_pose_diag.change_mask[mask];
+-            }
+-            if (!p->inveh && motion->mesh_cham_valid && motion->mesh_valid && motion->mesh_h==e->mesh_h &&
+-                motion->mesh_head==e->mesh_native[0] && motion->cham_root==e->cham_native[0] &&
+-                hx*hx+hy*hy+hz*hz<=.0225f &&
+-                rr_cham_coherence_hold(motion->cham_skin,p->cham_skin,motion->cham_yaw,p->rot_yaw,
+-                                       now,now-motion->cham_time,&motion->cham_hold_since,&motion->cham_hold_pending)) {
+-                if (g_pose_diag_enabled) { ++g_pose_diag.held_spikes; if (p->inveh) ++g_pose_diag.seated_holds; }
+-                p->cham_valid=0; p->nbones=0; p->full_rig=0; p->mesh_bones=0;
+-                return 0;
+             }
+             p->cham_sample_at = now;
+             motion->cham_root = e->cham_native[0];
+@@ -4602,11 +4538,10 @@
+         p->inveh = snap[i].inveh;
+         p->vehicle_id = snap[i].vehicle_id;
+         /* Do not reuse an on-foot pose after entering a seat (or a pose from
+-         * another vehicle). The next live read also resets branch filters. */
++         * another vehicle). The next live read supplies the new pose. */
+         if (m->seat_state_known && (m->seat_inveh != p->inveh ||
+             (p->inveh && m->seat_vehicle_id != p->vehicle_id))) {
+             m->mesh_valid = m->mesh_cham_valid = 0;
+-            m->cham_hold_pending = 0;
+         }
+         m->seat_state_known = 1;
+         m->seat_inveh = p->inveh;
+@@ -4659,14 +4594,14 @@
+             }
+         }
+ 
+-        if (!p->hidden_in_object && (cfg->show_skeleton || cfg->aa_on) && snap[i].skel) {
++        if (!p->hidden_in_object && (cfg->show_skeleton || cfg->aa_on || cfg->sa_on || cfg->aa_trigger) && snap[i].skel) {
+             int nb = hexa_build_bone_positions(snap[i].skel, f[4], p->pos.x, p->pos.y, p->pos.z, p->bone);
+             p->nbones = (nb > 0 && nb <= RR_MAX_BONES) ? nb : 0;
+             if (p->nbones) memcpy(p->bone_group, g_skelcfg.group, sizeof(p->bone_group));
+         }
+         int mesh_ok=0;
+-        if (!p->hidden_in_object && (cfg->enabled || cfg->aa_on) && snap[i].mesh_h &&
+-            (!p->inveh || cfg->show_skeleton || cfg->cham_on || cfg->aa_on)) {
++        if (!p->hidden_in_object && (cfg->enabled || cfg->aa_on || cfg->sa_on || cfg->aa_trigger) && snap[i].mesh_h &&
++            (!p->inveh || cfg->show_skeleton || cfg->cham_on || cfg->aa_on || cfg->sa_on || cfg->aa_trigger)) {
+             /* A malformed or recycled rig must not suppress every ESP marker. */
+             if (g_pose_diag_enabled && !p->local) ++g_pose_diag.attempts;
+             __try { mesh_ok=hexa_build_mesh_bones(&snap[i],p,pose_now); }
+@@ -4675,7 +4610,7 @@
+         }
+         else if (g_pose_diag_enabled && !p->local && !p->hidden_in_object && !snap[i].mesh_h) ++g_pose_diag.missing_rig;
+         if (!mesh_ok && !p->hidden_in_object && !p->local &&
+-            (cfg->show_skeleton || cfg->cham_on || cfg->aa_on)) {
++            (cfg->show_skeleton || cfg->cham_on || cfg->aa_on || cfg->sa_on || cfg->aa_trigger)) {
+             mesh_ok = hexa_reuse_mesh_pose(&snap[i], m, p, sampled_pos, pose_now);
+             if (g_pose_diag_enabled && mesh_ok) ++g_pose_diag.reused_mesh;
+         }
+@@ -4688,7 +4623,7 @@
+             p->head.x=p->bone[6][0]; p->head.y=p->bone[6][1]; p->head.z=p->bone[6][2];
+         }
+         /* Retain the last rendered pose through a brief read gap. */
+-        if (!p->hidden_in_object && (cfg->cham_on || cfg->aa_on) && !p->local && !p->cham_valid) {
++        if (!p->hidden_in_object && (cfg->cham_on || cfg->aa_on || cfg->sa_on || cfg->aa_trigger) && !p->local && !p->cham_valid) {
+             hexa_reuse_highlight_pose(&snap[i], m, p, sampled_pos, pose_now);
+             if (g_pose_diag_enabled && p->cham_valid) ++g_pose_diag.reused_cham;
+         }
+diff --git a/rr_game.h b/rr_game.h
+--- a/rr_game.h
++++ b/rr_game.h
+@@ -75,7 +75,7 @@
+     float    dist;                 /* metres from the camera                */
+     float    rot_yaw;              /* yaw, degrees                          */
+     int      dead;
+-    int      down;                 /* validated knockout endTs > Unix now + 1s */
++    int      down;                 /* validated knockout endTs > Unix now */
+     int      local;                /* RR_LOCAL_* or zero for a remote player */
+     unsigned relationships;        /* RR_REL_* relative to the local player  */
+     int      valid;
+@@ -97,24 +97,17 @@
+     return player && !player->down && !player->dead && player->health != 0;
+ }
+ 
+-/* A confirmed knockout, or a rig lying flat when the game left p->down clear.
+- * Only a measured skeleton is tested: an estimated head is always 1.65 m above
+- * the feet, so it never collapses. cham_valid is NOT required, because it is
+- * false whenever chams are off and the test would then never run.
+- * NaN comparisons are false, so an unusable head reads as "not knocked". */
++/* Knockout is a replicated state. A crouched or seated rig can have a low
++ * head and must not be classified as knocked from its geometry. */
+ static inline int rr_knocked(const RR_PLAYER* player) {
+-    if (!player) return 0;
+-    if (player->down) return 1;
+-    if (player->dead || !player->mesh_bones) return 0;
+-    float dx = player->head.x - player->pos.x;
+-    float dy = player->head.y - player->pos.y;
+-    float dz = player->head.z - player->pos.z;
+-    return dx*dx + dy*dy + dz*dz < 0.64f;
++    return player && player->down;
+ }
+ 
+ /* Party member, config friend or remembered name. Implemented in rr_draw.c;
+  * declared here so aim, silent aim and trigger share one rule. */
+ int hexa_friend_is(const RR_PLAYER* player);
++int hexa_friend_set(const RR_PLAYER* player, int excluded);
++void hexa_friends_clear(void);
+ 
+ typedef struct RR_CAMERA {
+     RR_V3 pos;
+@@ -128,12 +121,6 @@
+     uint64_t scene_world;
+     unsigned scene_epoch;
+ } RR_CAMERA;
+-
+-/* One game frame of camera delay, so the overlay is projected for the frame
+- * the game is actually showing. Push each freshly validated camera sample,
+- * then render with the pointer returned by use(). */
+-void hexa_camera_delay_push(const RR_CAMERA* fresh);
+-const RR_CAMERA* hexa_camera_delay_use(const RR_CAMERA* fresh);
+ 
+ /* Resolve the module, classes and current instances; start background
+  * discovery if needed. Return 1 when the initial scan finds characters.
+diff --git a/rr_noclip.c b/rr_noclip.c
+--- a/rr_noclip.c
++++ b/rr_noclip.c
+@@ -11,6 +11,7 @@
+ #include "rr_noclip.h"
+ #include "rr_game.h"
+ #include "rr_mem.h"
++#include "rr_unity.h"
+ #include "menu_bridge.h"
+ #include "robrun_offsets.h"
+ #include "robrun_sdk_offsets.h"
+@@ -27,34 +28,8 @@
+ #define RR_OFF_CHAR_TRANSFORM 0x58u
+ #endif
+ 
+-/* TransformModel._x/_y/_z sono IPrimitiveData<float>: il campo e' un puntatore,
+- * il valore float sta a +0x18 dal puntatore. */
+-#ifndef RR_OFF_CTM_X
+-#define RR_OFF_CTM_X 0x10u
+-#endif
+-
+-#ifndef RR_OFF_CTM_Y
+-#define RR_OFF_CTM_Y 0x18u
+-#endif
+-
+-#ifndef RR_OFF_CTM_Z
+-#define RR_OFF_CTM_Z 0x20u
+-#endif
+-
+-#ifndef RR_OFF_PRIM_VALUE
+-#define RR_OFF_PRIM_VALUE 0x18u
+-#endif
+-
+-#ifndef RR_OFF_CAM_FWD
+-#define RR_OFF_CAM_FWD 0x3Cu
+-#endif
+-
+-#ifndef RR_OFF_CAM_RIGHT
+-#define RR_OFF_CAM_RIGHT 0x48u
+-#endif
+-
+-#ifndef RR_OFF_CAM_UP
+-#define RR_OFF_CAM_UP 0x54u
++#if RR_OFF_CTM_Y != RR_OFF_CTM_X + 4 || RR_OFF_CTM_Z != RR_OFF_CTM_X + 8
++#error CharacterTransformModel coordinates are no longer contiguous.
+ #endif
+ 
+ /* Limite di passo per tick. */
+@@ -63,38 +38,25 @@
+ /* Finestra in cui, dopo il rilascio, continuiamo a riaffermare la posizione. */
+ #define RR_NOCLIP_SETTLE_S 1.0
+ 
+-/* Sotto questa distanza la posizione in memoria e' la nostra: il gioco l'ha
+- * accettata. Sopra, il gioco ci ha spostati e adottiamo il suo movimento. */
+-#define RR_NOCLIP_ACCEPT_M 0.05f
+-#define RR_NOCLIP_ADOPT_M  0.50f
+-
+-/* Quanti tick consecutivi "fermi" servono per chiudere il settle. */
+-#define RR_NOCLIP_QUIET_TICKS 6
+-
+ /* Differenza minima perche' valga la pena riscrivere. */
+ #define RR_NOCLIP_WRITE_EPS 0.0005f
+ 
+ /* TTL delle cache (ms). */
+-#define RR_NOCLIP_ID_TTL  250
+ #define RR_NOCLIP_CAM_TTL 500
++#define RR_OFF_PRIM_VALUE 0x18u
+ 
+ extern uint32_t g_rr_pid;
+ 
+ typedef struct {
+     bool enabled;
+     bool working;
+-    bool hold_mode;
+     bool release_hold;
+     double release_until;
+     float speed;
+     float fast_mult;
+-    bool prev_f6;
+-    int last_sync_cfg;
+     bool has_anchor;
+     RR_V3 anchor_pos;
+     RR_V3 release_pos;
+-    RR_V3 last_written;
+-    int settle_ok;
+     char status[96];
+     LARGE_INTEGER prev_counter;
+     LARGE_INTEGER freq;
+@@ -104,33 +66,20 @@
+ static RR_NoclipCtx g_nc = {
+     .enabled = false,
+     .working = false,
+-    .hold_mode = false,
+     .release_hold = false,
+     .release_until = 0.0,
+     .speed = 6.0f,
+     .fast_mult = 2.0f,
+-    .prev_f6 = false,
+-    .last_sync_cfg = -1,
+     .has_anchor = false,
+     .anchor_pos = { 0.0f, 0.0f, 0.0f },
+     .release_pos = { 0.0f, 0.0f, 0.0f },
+-    .last_written = { 0.0f, 0.0f, 0.0f },
+-    .settle_ok = 0,
+     .status = "No clip off",
+     .prev_counter = { 0 },
+     .freq = { 0 },
+     .has_timer = false
+ };
+ 
+-static CRITICAL_SECTION g_nc_lock;
+-static bool g_nc_lock_init = false;
+-
+-static void nc_ensure_lock(void) {
+-    if (!g_nc_lock_init) {
+-        InitializeCriticalSection(&g_nc_lock);
+-        g_nc_lock_init = true;
+-    }
+-}
++static SRWLOCK g_nc_lock = SRWLOCK_INIT;
+ 
+ /* Diagnostica su %TEMP%\noclip_debug.txt, indipendente da rr_diag. */
+ static void nc_log(const char* fmt, ...) {
+@@ -152,14 +101,13 @@
+ }
+ 
+ static void nc_set_status(bool working, const char* text) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     g_nc.working = working;
+     if (text) {
+         strncpy(g_nc.status, text, sizeof(g_nc.status) - 1);
+         g_nc.status[sizeof(g_nc.status) - 1] = '\0';
+     }
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+ }
+ 
+ static RR_V3 nc_add(RR_V3 a, RR_V3 b) {
+@@ -254,13 +202,13 @@
+         return g_nc_cam_ptr;
+     }
+     uint64_t cam = 0;
+-    if (game_entry_probe(NULL, NULL, &cam) && PL(cam)) {
++    if (PL(battle_model) && rr_read(battle_model + RR_OFF_BATTLE_CAM_MODEL, &cam, sizeof(cam)) &&
++        u_is(cam, "BattleCameraModel")) {
+         g_nc_cam_ptr = cam;
+         g_nc_cam_at = now;
+         return cam;
+     }
+-    if (PL(battle_model) &&
+-        rr_read(battle_model + RR_OFF_BATTLE_CAM_MODEL, &cam, sizeof(cam)) && PL(cam)) {
++    if (game_entry_probe(NULL, NULL, &cam) && u_is(cam, "BattleCameraModel")) {
+         g_nc_cam_ptr = cam;
+         g_nc_cam_at = now;
+         return cam;
+@@ -292,188 +240,111 @@
+     return 1;
+ }
+ 
+-/* I tre campi sono puntatori a IPrimitiveData<float>. */
+-static int nc_prim_ptrs(uint64_t ctm, uint64_t* px, uint64_t* py, uint64_t* pz) {
+-    if (!rr_read(ctm + RR_OFF_CTM_X, px, sizeof(*px)) || !PL(*px)) return 0;
+-    if (!rr_read(ctm + RR_OFF_CTM_Y, py, sizeof(*py)) || !PL(*py)) return 0;
+-    if (!rr_read(ctm + RR_OFF_CTM_Z, pz, sizeof(*pz)) || !PL(*pz)) return 0;
++typedef struct {
++    uint64_t model, axis[3];
++    int contiguous;
++} NC_POSITION;
++
++/* CharacterTransformModel stores packed floats. TransformModel stores three
++ * IPrimitiveData<float> references whose FloatData payload is at +0x18. */
++static int nc_position(uint64_t model, NC_POSITION* target, RR_V3* pos) {
++    memset(target, 0, sizeof(*target));
++    target->model = model;
++    if (u_is(model, "CharacterTransformModel")) {
++        target->contiguous = 1;
++        target->axis[0] = model + RR_OFF_CTM_X;
++        target->axis[1] = model + RR_OFF_CTM_Y;
++        target->axis[2] = model + RR_OFF_CTM_Z;
++        return rr_read(target->axis[0], pos, sizeof(*pos)) && v3_sane_world(*pos);
++    }
++    if (!u_is(model, "TransformModel")) return 0;
++    const uint32_t offsets[3] = {RR_OFF_TRANSFORM_X, RR_OFF_TRANSFORM_Y, RR_OFF_TRANSFORM_Z};
++    float values[3];
++    for (int i = 0; i < 3; ++i) {
++        uint64_t data = 0;
++        if (!rr_read(model + offsets[i], &data, sizeof(data)) || !u_is(data, "FloatData")) return 0;
++        target->axis[i] = data + RR_OFF_PRIM_VALUE;
++        if (!rr_read(target->axis[i], &values[i], sizeof(values[i]))) return 0;
++    }
++    *pos = (RR_V3){values[0], values[1], values[2]};
++    return v3_sane_world(*pos);
++}
++
++static int nc_write_position(const NC_POSITION* target, RR_V3 pos) {
++    NC_POSITION current;
++    RR_V3 memory;
++    if (!v3_sane_world(pos) || !nc_position(target->model, &current, &memory) ||
++        memcmp(target->axis, current.axis, sizeof(target->axis)) ||
++        target->contiguous != current.contiguous) return 0;
++    if (target->contiguous) {
++        if (nc_dist(pos, memory) <= RR_NOCLIP_WRITE_EPS) return 1;
++        return rr_write(target->axis[0], &pos, sizeof(pos));
++    }
++    const float next[3] = {pos.x, pos.y, pos.z};
++    const float previous[3] = {memory.x, memory.y, memory.z};
++    for (int i = 0; i < 3; ++i) {
++        if (fabsf(next[i] - previous[i]) > RR_NOCLIP_WRITE_EPS &&
++            !rr_write(target->axis[i], &next[i], sizeof(next[i]))) return 0;
++    }
+     return 1;
+ }
+ 
+-static int nc_prim_read(uint64_t px, uint64_t py, uint64_t pz, RR_V3* out) {
+-    if (!rr_read(px + RR_OFF_PRIM_VALUE, &out->x, sizeof(float))) return 0;
+-    if (!rr_read(py + RR_OFF_PRIM_VALUE, &out->y, sizeof(float))) return 0;
+-    if (!rr_read(pz + RR_OFF_PRIM_VALUE, &out->z, sizeof(float))) return 0;
+-    return 1;
+-}
+-
+-/* Scrive solo gli assi che differiscono dalla memoria: niente spam di scritture
+- * identiche, che e' la principale fonte di scatti. */
+-static int nc_prim_write(uint64_t px, uint64_t py, uint64_t pz, RR_V3 pos, RR_V3 mem) {
+-    if (fabsf(pos.x - mem.x) > RR_NOCLIP_WRITE_EPS) {
+-        if (!rr_write(px + RR_OFF_PRIM_VALUE, &pos.x, sizeof(float))) return 0;
+-    }
+-    if (fabsf(pos.y - mem.y) > RR_NOCLIP_WRITE_EPS) {
+-        if (!rr_write(py + RR_OFF_PRIM_VALUE, &pos.y, sizeof(float))) return 0;
+-    }
+-    if (fabsf(pos.z - mem.z) > RR_NOCLIP_WRITE_EPS) {
+-        if (!rr_write(pz + RR_OFF_PRIM_VALUE, &pos.z, sizeof(float))) return 0;
+-    }
+-    return 1;
+-}
+-
+-static void sync_from_config(void) {
++/* Resolve a seated vehicle through the same dictionaries and entity-ID
++ * layouts used by the snapshot reader. Its pivot preserves the seat offset. */
++static int nc_active_transform(uint64_t character, uint64_t battle, uint64_t* transform) {
++    uint64_t in_vehicle = 0;
++    if (!rr_read(character + RR_OFF_CHAR_INVEH, &in_vehicle, sizeof(in_vehicle))) return 0;
++    if (in_vehicle) {
++        if (!u_is(in_vehicle, "InVehicleModel")) return 0;
++        uint64_t data = rr_u64(in_vehicle + RR_OFF_INVEH_ID);
++        int32_t vehicle_id = -1;
++        if ((!u_is(data, "IntData") && !u_is(data, "BattleEntityIdData")) ||
++            !rr_read(data + RR_OFF_PRIM_VALUE, &vehicle_id, sizeof(vehicle_id))) return 0;
++        if (vehicle_id >= 0) {
++            uint64_t entities = rr_u64(battle + RR_OFF_BATTLE_ENTITIES);
++            uint64_t world = rr_u64(entities + RR_OFF_BATTLE_WORLD);
++            if (!u_is(battle, "BattleModel") || !u_is(entities, "BattleEntitiesModel") ||
++                !u_is(world, "WorldEntitiesModel")) return 0;
++            for (int kind = 0; kind < 2; ++kind) {
++                uint64_t dictionary = rr_u64(world + (kind ? RR_OFF_WEM_HELICOPTERS : RR_OFF_WEM_CARS));
++                uint64_t entries = 0;
++                int count = 0, stride = 0;
++                if (!u_is(dictionary, "Dictionary`2") || !u_dict(dictionary, &count, &entries, &stride) ||
++                    count > 4096 || stride != 0x18) continue;
++                for (int i = 0; i < count; ++i) {
++                    uint8_t row[0x18]; int32_t hash, key, id; uint64_t vehicle;
++                    if (!rr_read(entries + (uint64_t)i * sizeof(row), row, sizeof(row))) return 0;
++                    memcpy(&hash, row, 4); memcpy(&key, row + 8, 4); memcpy(&vehicle, row + 16, 8);
++                    if (hash < 0 || key != vehicle_id || !u_is(vehicle, kind ? "HelicopterModel" : "CarModel")) continue;
++                    if (!rr_read(vehicle + (kind ? RR_OFF_HELI_ID : RR_OFF_CAR_ID), &id, sizeof(id)) || id != key) return 0;
++                    *transform = rr_u64(vehicle + (kind ? RR_OFF_HELI_TRANSFORM : RR_OFF_CAR_TRANSFORM));
++                    return PL(*transform);
++                }
++            }
++            return 0;
++        }
++    }
++    *transform = rr_u64(character + RR_OFF_CHAR_TRANSFORM);
++    return PL(*transform);
++}
++
++static int nc_write_current(uint64_t character, uint64_t battle, const NC_POSITION* target, RR_V3 pos) {
+     BR_Config* cfg = br_get();
+-    if (!cfg) return;
+-
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
+-#ifdef RR_HAS_NOCLIP_CFG
+-    if (g_nc.hold_mode) {
+-        if (cfg->noclip_speed > 0) {
+-            g_nc.speed = (float)cfg->noclip_speed;
+-        }
+-        LeaveCriticalSection(&g_nc_lock);
+-        return;
+-    }
+-    int cfg_on = cfg->noclip_on ? 1 : 0;
+-    if (g_nc.last_sync_cfg != cfg_on) {
+-        g_nc.last_sync_cfg = cfg_on;
+-        g_nc.enabled = cfg_on != 0;
+-        if (!cfg_on) {
+-            g_nc.has_anchor = false;
+-        }
+-    }
+-    if (cfg->noclip_speed > 0) {
+-        g_nc.speed = (float)cfg->noclip_speed;
+-    }
+-#else
+-    (void)cfg;
+-#endif
+-    LeaveCriticalSection(&g_nc_lock);
+-}
+-
+-/* Helper per liste IL2CPP (items a +0x10, count a +0x18). */
+-static bool read_il2cpp_list(uint64_t list_ptr, uint64_t* out_items, int32_t* out_count) {
+-    if (!PL(list_ptr) || !out_items || !out_count) return false;
+-    uint64_t items = 0;
+-    int32_t count = 0;
+-    if (!rr_read(list_ptr + 0x10u, &items, sizeof(items)) ||
+-        !rr_read(list_ptr + 0x18u, &count, sizeof(count))) {
+-        return false;
+-    }
+-    if (!PL(items) || count <= 0 || count > 4096) return false;
+-    *out_items = items;
+-    *out_count = count;
+-    return true;
+-}
+-
+-/* Se il carattere e' in un veicolo, ne risolve il TransformModel. */
+-static bool resolve_active_vehicle_transform(uint64_t local_char_model, uint64_t battle_model, uint64_t* out_veh_tm) {
+-    if (!out_veh_tm) return false;
+-    *out_veh_tm = 0;
+-
+-    if (!PL(local_char_model) || !PL(battle_model)) return false;
+-
+-    uint64_t in_veh = 0;
+-    if (!rr_read(local_char_model + RR_OFF_CHAR_INVEH, &in_veh, sizeof(in_veh)) || !PL(in_veh)) {
+-        return false;
+-    }
+-
+-    uint64_t target_entity_id = 0;
+-    int32_t veh_type = 0;
+-    if (!rr_read(in_veh + RR_OFF_INVEH_ID, &target_entity_id, sizeof(target_entity_id)) ||
+-        target_entity_id == 0) {
+-        return false;
+-    }
+-    (void)rr_read(in_veh + RR_OFF_INVEH_TYPE, &veh_type, sizeof(veh_type));
+-
+-    uint64_t battle_entities = 0;
+-    uint64_t wem = 0;
+-    if (!rr_read(battle_model + RR_OFF_BATTLE_ENTITIES, &battle_entities, sizeof(battle_entities)) || !PL(battle_entities)) {
+-        return false;
+-    }
+-    if (!rr_read(battle_entities + RR_OFF_BATTLE_WORLD, &wem, sizeof(wem)) || !PL(wem)) {
+-        return false;
+-    }
+-
+-    /* 1. Auto (_cars -> CarModel -> Id, Transform) */
+-    uint64_t cars_list = 0, items = 0;
+-    int32_t count = 0;
+-    if (rr_read(wem + RR_OFF_WEM_CARS, &cars_list, sizeof(cars_list)) &&
+-        read_il2cpp_list(cars_list, &items, &count)) {
+-        for (int32_t i = 0; i < count; ++i) {
+-            uint64_t car = 0, car_id = 0, tm = 0;
+-            if (!rr_read(items + 0x20u + (uint64_t)i * 8u, &car, sizeof(car)) || !PL(car)) continue;
+-            if (!rr_read(car + RR_OFF_CAR_ID, &car_id, sizeof(car_id)) || car_id != target_entity_id) continue;
+-            if (rr_read(car + RR_OFF_CAR_TRANSFORM, &tm, sizeof(tm)) && PL(tm)) {
+-                *out_veh_tm = tm;
+-                return true;
+-            }
+-        }
+-    }
+-
+-    /* 2. Elicotteri (_helicopters -> HelicopterModel -> Id, Transform) */
+-    uint64_t helis_list = 0;
+-    if (rr_read(wem + RR_OFF_WEM_HELICOPTERS, &helis_list, sizeof(helis_list)) &&
+-        read_il2cpp_list(helis_list, &items, &count)) {
+-        for (int32_t i = 0; i < count; ++i) {
+-            uint64_t heli = 0, heli_id = 0, tm = 0;
+-            if (!rr_read(items + 0x20u + (uint64_t)i * 8u, &heli, sizeof(heli)) || !PL(heli)) continue;
+-            if (!rr_read(heli + RR_OFF_HELI_ID, &heli_id, sizeof(heli_id)) || heli_id != target_entity_id) continue;
+-            if (rr_read(heli + RR_OFF_HELI_TRANSFORM, &tm, sizeof(tm)) && PL(tm)) {
+-                *out_veh_tm = tm;
+-                return true;
+-            }
+-        }
+-    }
+-
+-    return false;
+-}
+-
+-/* Aggiorna la posizione del ReplicatedTransform. */
+-static void sync_replicated_transform_pos(uint64_t local_char_model, RR_V3 pos) {
+-    if (!PL(local_char_model) || !v3_sane_world(pos)) return;
+-    uint64_t repl_tm = 0;
+-    if (!rr_read(local_char_model + RR_OFF_CHAR_REPL_TRANSFORM, &repl_tm, sizeof(repl_tm)) || !PL(repl_tm)) {
+-        return;
+-    }
+-    RR_V3 cur_pos = { 0.0f, 0.0f, 0.0f };
+-    if (!rr_read(repl_tm + RR_OFF_RTRANSFORM_POS, &cur_pos, sizeof(cur_pos)) || !v3_sane_world(cur_pos)) {
+-        return;
+-    }
+-    (void)rr_write(repl_tm + RR_OFF_RTRANSFORM_POS, &pos, sizeof(pos));
+-}
+-
+-/* Aggiorna la posizione del TransformModel del veicolo attivo. */
+-static void sync_vehicle_transform_pos(uint64_t veh_tm, RR_V3 pos) {
+-    if (!PL(veh_tm) || !v3_sane_world(pos)) return;
+-    double dx = (double)pos.x;
+-    double dy = (double)pos.y;
+-    double dz = (double)pos.z;
+-    double cur_x = 0.0, cur_y = 0.0, cur_z = 0.0;
+-    if (rr_read(veh_tm + RR_OFF_TRANSFORM_X, &cur_x, sizeof(cur_x)) &&
+-        rr_read(veh_tm + RR_OFF_TRANSFORM_Y, &cur_y, sizeof(cur_y)) &&
+-        rr_read(veh_tm + RR_OFF_TRANSFORM_Z, &cur_z, sizeof(cur_z)) &&
+-        isfinite(cur_x) && isfinite(cur_y) && isfinite(cur_z) &&
+-        fabs(cur_x) <= 500000.0 && fabs(cur_y) <= 500000.0 && fabs(cur_z) <= 500000.0) {
+-        (void)rr_write(veh_tm + RR_OFF_TRANSFORM_X, &dx, sizeof(dx));
+-        (void)rr_write(veh_tm + RR_OFF_TRANSFORM_Y, &dy, sizeof(dy));
+-        (void)rr_write(veh_tm + RR_OFF_TRANSFORM_Z, &dz, sizeof(dz));
+-    }
++    uint64_t current_transform = 0;
++    if (!cfg->noclip_on || cfg->menu_open || !game_is_focused() ||
++        character != rr_local_player() || !u_is(character, "BattleCharacterModel") ||
++        !nc_active_transform(character, battle, &current_transform) || current_transform != target->model) return 0;
++    return nc_write_position(target, pos);
+ }
+ 
+ void rr_noclip_set_enabled(bool enabled) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     g_nc.enabled = enabled;
+-    g_nc.last_sync_cfg = enabled ? 1 : 0;
+-    g_nc.settle_ok = 0;
+     g_nc.release_hold = false;
+     if (!enabled) {
+         g_nc.has_anchor = false;
+     }
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+ 
+     BR_Config* cfg = br_get();
+ #ifdef RR_HAS_NOCLIP_CFG
+@@ -488,101 +359,88 @@
+ }
+ 
+ bool rr_noclip_is_enabled(void) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     bool en = g_nc.enabled;
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+     return en;
+ }
+ 
+ bool rr_noclip_is_working(void) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     bool w = g_nc.working;
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+     return w;
+ }
+ 
+ void rr_noclip_get_status(char* out, size_t n) {
+     if (!out || n == 0) return;
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     strncpy(out, g_nc.status, n - 1);
+     out[n - 1] = '\0';
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+ }
+ 
+ void rr_noclip_set_speed(float speed, float fast_mult) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     if (speed > 0.0f && isfinite(speed)) g_nc.speed = speed;
+     if (fast_mult > 0.0f && isfinite(fast_mult)) g_nc.fast_mult = fast_mult;
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+ }
+ 
+ void rr_noclip_set_hold(bool on) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
+-    g_nc.hold_mode = true;
++    AcquireSRWLockExclusive(&g_nc_lock);
+     if (on) {
++        if (!g_nc.enabled) {
++            g_nc.release_hold = false;
++            g_nc.has_anchor = false;
++            g_nc.has_timer = false;
++        }
+         g_nc.enabled = true;
+-        g_nc.release_hold = false;
+-        g_nc.settle_ok = 0;
+-        g_nc.has_anchor = false;
+     } else {
+         if (g_nc.enabled && g_nc.has_anchor) {
+-            /* Rilascio: riaffermiamo l'ultima posizione per un attimo, ma
+-             * adottando il movimento del giocatore invece di inchiodarlo. */
++            /* Keep one immutable local destination for the bounded release.
++             * Reading our own writes back does not prove engine acceptance. */
+             g_nc.release_pos = g_nc.anchor_pos;
+-            g_nc.last_written = g_nc.anchor_pos;
+             g_nc.release_until = qpc_seconds() + RR_NOCLIP_SETTLE_S;
+             g_nc.release_hold = true;
+-            g_nc.settle_ok = 0;
+         }
+         g_nc.enabled = false;
+         g_nc.has_anchor = false;
+     }
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+ }
+ 
+ static int nc_settling(void) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     int s = g_nc.release_hold ? 1 : 0;
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+     return s;
+ }
+ 
+ static void nc_end_settle(const char* text) {
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    AcquireSRWLockExclusive(&g_nc_lock);
+     g_nc.release_hold = false;
+     g_nc.has_anchor = false;
+-    g_nc.settle_ok = 0;
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+     if (text) nc_set_status(false, text);
+ }
+ 
+ void rr_noclip_tick(uint64_t local_char_model, const RR_CAMERA* cam, uint64_t battle_model) {
+     float dt = compute_dt();
+-    sync_from_config();
+-
++    BR_Config* cfg = br_get();
+     bool focused = game_is_focused();
+-    bool f6_down = focused && ((GetAsyncKeyState(VK_F6) & 0x8000) != 0);
+-    if (f6_down && !g_nc.prev_f6) {
+-        rr_noclip_set_enabled(!rr_noclip_is_enabled());
+-    }
+-    g_nc.prev_f6 = f6_down;
+-
+-    nc_ensure_lock();
+-    EnterCriticalSection(&g_nc_lock);
++    if (!focused || cfg->menu_open || !cfg->noclip_on) {
++        rr_noclip_set_hold(false);
++        nc_end_settle(cfg->noclip_on ? "No clip paused" : "No clip off");
++        return;
++    }
++
++    AcquireSRWLockExclusive(&g_nc_lock);
+     bool releasing = g_nc.release_hold;
+     bool enabled = g_nc.enabled;
+     RR_V3 rel_pos = g_nc.release_pos;
+-    RR_V3 rel_last = g_nc.last_written;
+     double rel_until = g_nc.release_until;
+-    int settle_ok = g_nc.settle_ok;
+-    LeaveCriticalSection(&g_nc_lock);
++    ReleaseSRWLockExclusive(&g_nc_lock);
+ 
+     if (!enabled && !releasing) {
+         nc_set_status(false, "No clip off");
+@@ -590,74 +448,54 @@
+     }
+ 
+     if (!rr_drv_ready() || !g_rr_pid) {
+-        nc_set_status(false, "No clip not work (driver/game)");
++        nc_end_settle("No clip not work (driver/game)");
+         return;
+     }
+ 
+-    if (!PL(local_char_model)) {
+-        nc_set_status(false, "No clip not work (no local player)");
++    if (!PL(local_char_model) || local_char_model != rr_local_player() ||
++        !u_is(local_char_model, "BattleCharacterModel")) {
++        nc_end_settle("No clip waiting for local player");
+         return;
+     }
+-
+     uint64_t ctm = 0;
+-    if (!rr_read(local_char_model + RR_OFF_CHAR_TRANSFORM, &ctm, sizeof(ctm)) || !PL(ctm)) {
+-        nc_set_status(false, "No clip not work (no transform)");
++    NC_POSITION target;
++    RR_V3 mem_pos;
++    if (!nc_active_transform(local_char_model, battle_model, &ctm) ||
++        !nc_position(ctm, &target, &mem_pos)) {
++        nc_end_settle("No clip unavailable (transform layout)");
+         return;
+     }
+-
+-    uint64_t px = 0, py = 0, pz = 0;
+-    if (!nc_prim_ptrs(ctm, &px, &py, &pz)) {
+-        nc_set_status(false, "No clip not work (no prim)");
+-        return;
+-    }
+-
+-    RR_V3 mem_pos = { 0.0f, 0.0f, 0.0f };
+-    if (!nc_prim_read(px, py, pz, &mem_pos) || !v3_sane_world(mem_pos)) {
+-        nc_set_status(false, "No clip not work (bad pos)");
+-        return;
++    static uint64_t previous_character, previous_transform;
++    static uint32_t previous_pid;
++    if (local_char_model != previous_character || ctm != previous_transform || g_rr_pid != previous_pid) {
++        nc_end_settle(NULL);
++        releasing = false;
++        previous_character = local_char_model;
++        previous_transform = ctm;
++        previous_pid = g_rr_pid;
++        if (!enabled) return;
+     }
+ 
+     RR_V3 pos = mem_pos;
+ 
+     if (releasing) {
+-        float moved = nc_dist(mem_pos, rel_last);
+-
+-        if (moved < RR_NOCLIP_ADOPT_M) {
+-            /* Movimento del giocatore: lo adottiamo invece di contrastarlo. */
+-            RR_V3 delta = { mem_pos.x - rel_last.x, mem_pos.y - rel_last.y, mem_pos.z - rel_last.z };
+-            rel_pos = nc_add(rel_pos, delta);
+-        }
++        /* The release target is the last requested point. Engine rewinds
++         * must not be accumulated into that target as normal movement. */
+         pos = rel_pos;
+ 
+-        if (moved < RR_NOCLIP_ACCEPT_M) {
+-            settle_ok += 1;
+-        } else {
+-            settle_ok = 0;
+-        }
+-
+-        if (qpc_seconds() > rel_until || settle_ok >= RR_NOCLIP_QUIET_TICKS) {
+-            if (!nc_prim_write(px, py, pz, pos, mem_pos)) {
+-                nc_set_status(false, "No clip not work (write failed)");
++        if (qpc_seconds() >= rel_until) {
++            if (!nc_write_current(local_char_model, battle_model, &target, pos)) {
++                nc_end_settle("No clip write failed");
+                 return;
+             }
+-            sync_replicated_transform_pos(local_char_model, pos);
+-            uint64_t veh_tm = 0;
+-            if (resolve_active_vehicle_transform(local_char_model, battle_model, &veh_tm)) {
+-                sync_vehicle_transform_pos(veh_tm, pos);
+-            }
+-            nc_end_settle("No clip off");
++            nc_log("release end target=%.4f,%.4f,%.4f observed=%.4f,%.4f,%.4f error_m=%.4f; local write is not engine acknowledgement",
++                   pos.x,pos.y,pos.z,mem_pos.x,mem_pos.y,mem_pos.z,nc_dist(pos,mem_pos));
++            nc_end_settle("No clip released (local writes ended)");
+             return;
+         }
+ 
+-        nc_ensure_lock();
+-        EnterCriticalSection(&g_nc_lock);
+-        g_nc.release_pos = pos;
+-        g_nc.last_written = pos;
+-        g_nc.settle_ok = settle_ok;
+-        LeaveCriticalSection(&g_nc_lock);
+     } else {
+-        nc_ensure_lock();
+-        EnterCriticalSection(&g_nc_lock);
++        AcquireSRWLockExclusive(&g_nc_lock);
+         if (!g_nc.has_anchor) {
+             g_nc.anchor_pos = mem_pos;
+             g_nc.has_anchor = true;
+@@ -665,7 +503,7 @@
+         pos = g_nc.anchor_pos;
+         float base_speed = g_nc.speed;
+         float fast_mult = g_nc.fast_mult;
+-        LeaveCriticalSection(&g_nc_lock);
++        ReleaseSRWLockExclusive(&g_nc_lock);
+ 
+         RR_V3 fwd_fb = { 0.0f, 0.0f, 1.0f };
+         RR_V3 right_fb = { 1.0f, 0.0f, 0.0f };
+@@ -684,19 +522,21 @@
+         if (use_cam && use_cam->valid) {
+             bool ok_f = v3_normalize_safe(use_cam->fwd, fwd_fb, &fwd);
+             bool ok_r = v3_normalize_safe(use_cam->right, right_fb, &right);
+-            bool ok_u = v3_normalize_safe(use_cam->up, up_fb, &up);
+-            got_dir = (ok_f && ok_r && ok_u);
+-        }
+-
++            /* Space/Ctrl use world vertical, independently of camera pitch. */
++            got_dir = (ok_f && ok_r);
++        }
++
++        if (!got_dir) {
++            nc_end_settle("No clip waiting for camera");
++            return;
++        }
+         RR_V3 move = { 0.0f, 0.0f, 0.0f };
+-        if (got_dir) {
+-            if (GetAsyncKeyState('W') & 0x8000)        move = nc_add(move, fwd);
+-            if (GetAsyncKeyState('S') & 0x8000)        move = nc_add(move, nc_scale(fwd, -1.0f));
+-            if (GetAsyncKeyState('D') & 0x8000)        move = nc_add(move, right);
+-            if (GetAsyncKeyState('A') & 0x8000)        move = nc_add(move, nc_scale(right, -1.0f));
+-            if (GetAsyncKeyState(VK_SPACE) & 0x8000)   move = nc_add(move, up);
+-            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) move = nc_add(move, nc_scale(up, -1.0f));
+-        }
++        if (GetAsyncKeyState('W') & 0x8000)        move = nc_add(move, fwd);
++        if (GetAsyncKeyState('S') & 0x8000)        move = nc_add(move, nc_scale(fwd, -1.0f));
++        if (GetAsyncKeyState('D') & 0x8000)        move = nc_add(move, right);
++        if (GetAsyncKeyState('A') & 0x8000)        move = nc_add(move, nc_scale(right, -1.0f));
++        if (GetAsyncKeyState(VK_SPACE) & 0x8000)   move = nc_add(move, up);
++        if (GetAsyncKeyState(VK_CONTROL) & 0x8000) move = nc_add(move, nc_scale(up, -1.0f));
+ 
+         RR_V3 move_dir = { 0.0f, 0.0f, 0.0f };
+         if (v3_normalize_safe(move, move_dir, &move_dir)) {
+@@ -710,55 +550,40 @@
+             if (v3_sane_world(next_pos)) pos = next_pos;
+         }
+ 
+-        nc_ensure_lock();
+-        EnterCriticalSection(&g_nc_lock);
++        AcquireSRWLockExclusive(&g_nc_lock);
+         g_nc.anchor_pos = pos;
+-        g_nc.last_written = pos;
+         g_nc.has_anchor = true;
+-        LeaveCriticalSection(&g_nc_lock);
+-    }
+-
+-    if (!nc_prim_write(px, py, pz, pos, mem_pos)) {
+-        nc_set_status(false, "No clip not work (write failed)");
++        ReleaseSRWLockExclusive(&g_nc_lock);
++    }
++
++    if (!nc_write_current(local_char_model, battle_model, &target, pos)) {
++        nc_end_settle("No clip write failed");
+         return;
+     }
+ 
+-    sync_replicated_transform_pos(local_char_model, pos);
+-
+-    uint64_t veh_tm = 0;
+-    if (resolve_active_vehicle_transform(local_char_model, battle_model, &veh_tm)) {
+-        sync_vehicle_transform_pos(veh_tm, pos);
+-    }
+-
+-    nc_set_status(true, releasing ? "No clip settle" : "No clip work");
++
++    nc_set_status(true, releasing ? "No clip settle" : "No clip active (local write)");
+ }
+ 
+ /* ---------------------------------------------------------------------------
+  * Worker del bind: thread proprio, nessuna dipendenza dal renderer.
+  * ------------------------------------------------------------------------- */
+ 
+-static volatile LONG g_nc_started = 0;
++static HANDLE g_nc_thread;
+ static volatile LONG g_nc_quit = 0;
+ 
+ static uint64_t g_nc_lp = 0;
+ static uint64_t g_nc_bm = 0;
+-static DWORD g_nc_ids_at = 0;
+ 
+ static void nc_refresh_ids(void) {
+-    DWORD now = GetTickCount();
+-    if (PL(g_nc_lp) && (DWORD)(now - g_nc_ids_at) < RR_NOCLIP_ID_TTL) return;
+-    g_nc_lp = rr_local_player();
+-    g_nc_bm = nc_battle_model();
+-    g_nc_ids_at = now;
++    uint64_t player = rr_local_player(), battle = nc_battle_model();
++    if (player != g_nc_lp || battle != g_nc_bm) g_nc_cam_ptr = 0;
++    g_nc_lp = player;
++    g_nc_bm = battle;
+ }
+ 
+ static DWORD WINAPI nc_worker(LPVOID p) {
+     (void)p;
+-
+-    for (int i = 0; i < 600; ++i) {
+-        if (br_get() && rr_drv_ready()) break;
+-        Sleep(50);
+-    }
+ 
+     nc_log("worker avviato");
+ 
+@@ -785,19 +610,22 @@
+             rr_noclip_set_hold(false);
+         }
+ 
+-        if ((held && ready) || settling) {
++        if (!ready) {
++            nc_end_settle(cfg->noclip_on ? "No clip paused" : "No clip off");
++            g_nc_cam_ptr = 0;
++            g_nc.has_timer = false;
++        }
++        if (ready && (held || settling)) {
+             nc_refresh_ids();
+-            if (PL(g_nc_lp)) {
+-                RR_CAMERA cam;
+-                int cam_ok = nc_read_camera(&cam, g_nc_bm);
+-                rr_noclip_set_speed((float)cfg->noclip_speed, 2.0f);
+-                rr_noclip_tick(g_nc_lp, cam_ok ? &cam : NULL, g_nc_bm);
+-                if (held && first_fly) {
+-                    first_fly = 0;
+-                    nc_log("primo volo: lp=%llX bm=%llX cam=%d",
+-                           (unsigned long long)g_nc_lp,
+-                           (unsigned long long)g_nc_bm, cam_ok);
+-                }
++            RR_CAMERA cam;
++            int cam_ok = nc_read_camera(&cam, g_nc_bm);
++            rr_noclip_set_speed((float)cfg->noclip_speed, 2.0f);
++            rr_noclip_tick(g_nc_lp, cam_ok ? &cam : NULL, g_nc_bm);
++            if (held && first_fly) {
++                first_fly = 0;
++                nc_log("primo volo: lp=%llX bm=%llX cam=%d",
++                       (unsigned long long)g_nc_lp,
++                       (unsigned long long)g_nc_bm, cam_ok);
+             }
+         }
+ 
+@@ -821,18 +649,20 @@
+     return 0;
+ }
+ 
++/* Started explicitly after the application initializes its shared state. */
+ void rr_noclip_start(void) {
+-    if (InterlockedCompareExchange(&g_nc_started, 1, 0) != 0) return;
+-    nc_ensure_lock();
++    if (g_nc_thread) return;
+     InterlockedExchange(&g_nc_quit, 0);
+-    HANDLE thread = CreateThread(NULL, 0, nc_worker, NULL, 0, NULL);
+-    if (thread) CloseHandle(thread);
+-    nc_log("start richiesto");
+-}
+-
+-static void __cdecl nc_crt_init(void) {
+-    rr_noclip_start();
+-}
+-
+-#pragma section(".CRT$XCU", read)
+-__declspec(allocate(".CRT$XCU")) static void (__cdecl* nc_crt_init_ptr)(void) = nc_crt_init;
+\ No newline at end of file
++    g_nc_thread = CreateThread(NULL, 0, nc_worker, NULL, 0, NULL);
++    if (!g_nc_thread) nc_set_status(false, "No clip worker unavailable");
++}
++
++void rr_noclip_stop(void) {
++    InterlockedExchange(&g_nc_quit, 1);
++    if (g_nc_thread) {
++        WaitForSingleObject(g_nc_thread, INFINITE);
++        CloseHandle(g_nc_thread);
++        g_nc_thread = NULL;
++    }
++    nc_end_settle("No clip off");
++}
+diff --git a/rr_noclip.h b/rr_noclip.h
+--- a/rr_noclip.h
++++ b/rr_noclip.h
+@@ -8,6 +8,7 @@
+ #include "rr_game.h"
+ 
+ void rr_noclip_start(void);
++void rr_noclip_stop(void);
+ void rr_noclip_set_enabled(bool enabled);
+ void rr_noclip_set_hold(bool on);
+ bool rr_noclip_is_enabled(void);
+diff --git a/rr_pose_continuity.h b/rr_pose_continuity.h
+new file mode 100644
+--- /dev/null
++++ b/rr_pose_continuity.h
+@@ -0,0 +1,33 @@
++/* Brief whole-pose confirmation for multi-limb resets, in root-relative space. */
++#ifndef RR_POSE_CONTINUITY_H
++#define RR_POSE_CONTINUITY_H
++#include "rr_game.h"
++#include <math.h>
++typedef struct { unsigned since; int pending; } RR_POSE_CONFIRM;
++
++static int rr_pose_reset_hold(RR_POSE_CONFIRM* state, const float previous[][3],
++                              RR_V3 previous_root, const float current[][3],
++                              RR_V3 current_root, float previous_yaw, float current_yaw,
++                              unsigned now, unsigned age) {
++    float yaw = fabsf(current_yaw - previous_yaw);
++    yaw = fmodf(yaw, 360.0f);
++    if (yaw > 180.0f) yaw = 360.0f - yaw;
++    if (age >= 100 || !isfinite(yaw) || yaw > 8.0f) { state->pending = 0; return 0; }
++    const int joints[] = {RR_RIG_M_HEAD_1_JNT, RR_RIG_L_ARM_3_JNT, RR_RIG_R_ARM_3_JNT,
++                          RR_RIG_L_LEG_3_JNT, RR_RIG_R_LEG_3_JNT};
++    int changed = 0;
++    for (size_t i = 0; i < sizeof(joints)/sizeof(joints[0]); ++i) {
++        int b = joints[i];
++        float x = (current[b][0]-current_root.x) - (previous[b][0]-previous_root.x);
++        float y = (current[b][1]-current_root.y) - (previous[b][1]-previous_root.y);
++        float z = (current[b][2]-current_root.z) - (previous[b][2]-previous_root.z);
++        float distance2 = x*x + y*y + z*z;
++        if (isfinite(distance2) && distance2 > .0625f) ++changed;
++    }
++    if (changed < 2) { state->pending = 0; return 0; }
++    if (!state->pending) { state->pending = 1; state->since = now; }
++    if (now - state->since < 16) return 1;
++    state->pending = 0;
++    return 0;
++}
++#endif
+diff --git a/rr_pose_snapshot.h b/rr_pose_snapshot.h
+new file mode 100644
+--- /dev/null
++++ b/rr_pose_snapshot.h
+@@ -0,0 +1,59 @@
++/* Validate repeated reads of the joints and ancestors used by one rig. */
++#ifndef RR_POSE_SNAPSHOT_H
++#define RR_POSE_SNAPSHOT_H
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <math.h>
++
++typedef struct { float p[4], q[4], s[4]; } MESH_TRS;
++
++static int rr_pose_used_joints(const int* parents, int first, int count,
++                               const int* seeds, int seed_count, uint8_t* used) {
++    if (count < 1 || count > 2048) return 0;
++    memset(used, 0, (size_t)count);
++    for (int s = 0; s < seed_count; ++s) {
++        int index = seeds[s], depth = 0;
++        if (index == -1) continue;
++        while (index != -1) {
++            if (++depth > 128 || index < first || index - first >= count) return 0;
++            used[index - first] = 1;
++            index = parents[index - first];
++        }
++    }
++    return 1;
++}
++
++static int rr_pose_trs_valid(const MESH_TRS* t) {
++    float norm = 0;
++    for (int i = 0; i < 4; ++i) norm += t->q[i]*t->q[i];
++    if (!isfinite(norm) || norm < .25f || norm > 2.25f) return 0;
++    for (int i = 0; i < 3; ++i)
++        if (!isfinite(t->p[i]) || !isfinite(t->s[i])) return 0;
++    return 1;
++}
++
++/* A changed read is retried once. Reject observed instability or read failure
++ * before publication. Repeated reads cannot make external memory atomic. */
++static int rr_pose_read_stable(uint64_t address, MESH_TRS* sample, int count,
++                                const uint8_t* used,
++                                int (*read_array)(uint64_t, void*, size_t)) {
++    if (count < 1 || count > 2048 || !read_array) return 0;
++    MESH_TRS verify[2048];
++    size_t bytes = (size_t)count * sizeof(*sample);
++    for (int attempt = 0; attempt < 2; ++attempt) {
++        if (!read_array(address, verify, bytes)) return 0;
++        int same = 1;
++        for (int i = 0; i < count; ++i) {
++            if (!used[i]) continue;
++            if (!rr_pose_trs_valid(&verify[i])) return 0;
++            if (memcmp(sample[i].p, verify[i].p, 3*sizeof(float)) ||
++                memcmp(sample[i].q, verify[i].q, 4*sizeof(float)) ||
++                memcmp(sample[i].s, verify[i].s, 3*sizeof(float))) same = 0;
++        }
++        memcpy(sample, verify, bytes);
++        if (same) return 1;
++    }
++    return 0;
++}
++#endif
+diff --git a/rr_target_state.h b/rr_target_state.h
+--- a/rr_target_state.h
++++ b/rr_target_state.h
+@@ -49,7 +49,7 @@
+             io->read(data + 0x18, &end_ts, 8) && end_ts >= 0 && unix_ms > 0) {
+             result.end_ts = end_ts;
+             result.down_known = 1;
+-            result.down = end_ts > unix_ms && end_ts - unix_ms > 1000;
++            result.down = end_ts > unix_ms;
+         }
+     }
+     return result;
+diff --git a/run_regression_tests.bat b/run_regression_tests.bat
+new file mode 100644
+--- /dev/null
++++ b/run_regression_tests.bat
+@@ -0,0 +1,49 @@
++@echo off
++setlocal
++cd /d "%~dp0"
++where cl >nul 2>&1
++if errorlevel 1 (
++    set "VS="
++    for %%P in (
++        "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools"
++        "C:\Users\Francesco\Desktop\nova\tools\VSBuildTools"
++        "C:\Program Files\Microsoft Visual Studio\18\Community"
++        "C:\Program Files\Microsoft Visual Studio\18\Professional"
++        "C:\Program Files\Microsoft Visual Studio\2022\Community"
++        "C:\Program Files\Microsoft Visual Studio\2022\Professional"
++    ) do if not defined VS if exist "%%~P\VC\Auxiliary\Build\vcvars64.bat" set "VS=%%~P"
++    if not defined VS goto missing_compiler
++    call :setup
++    if errorlevel 1 exit /b 1
++)
++if not exist .test-build mkdir .test-build
++powershell.exe -NoProfile -Command "$s=[IO.File]::ReadAllText('rr_game.c'); $a=$s.IndexOf('/* Per-character pose cache'); $b=$s.IndexOf('static ENT_CACHE g_cache',$a); $c=$s.IndexOf('static int hexa_hold_complete_pose('); $d=$s.IndexOf('static int hexa_build_mesh_bones(',$c); if($a -lt 0 -or $b -lt $a -or $c -lt 0 -or $d -lt $c){exit 1}; [IO.File]::WriteAllText('.test-build/pose_runtime.c',$s.Substring($a,$b-$a)+$s.Substring($c,$d-$c))" || exit /b 1
++powershell.exe -NoProfile -Command "$s=[IO.File]::ReadAllText('rr_game.c'); $a=$s.IndexOf('int game_refresh_render_positions('); $b=$s.IndexOf('/* Init. */',$a); $c=$s.IndexOf('int game_snapshot_current('); $d=$s.IndexOf('/* Project. */',$c); if($a -lt 0 -or $b -lt $a -or $c -lt 0 -or $d -lt $c){exit 1}; [IO.File]::WriteAllText('.test-build/snapshot_refresh.c',$s.Substring($a,$b-$a)+$s.Substring($c,$d-$c))" || exit /b 1
++set "FLAGS=/nologo /O2 /Gy /Gw /MT /W3 /D_CRT_SECURE_NO_WARNINGS /DRR_HAS_NOCLIP_CFG"
++cl %FLAGS% alignment_filter_test.c rr_aim.c /Fo.test-build\ /Fe.test-build\alignment_filter_test.exe /link /OPT:REF /OPT:ICF user32.lib || exit /b 1
++cl %FLAGS% snapshot_alignment_test.c /Fo.test-build\ /Fe.test-build\snapshot_alignment_test.exe /link /OPT:REF /OPT:ICF || exit /b 1
++cl %FLAGS% aim_speed_test.c rr_aim.c /Fo.test-build\ /Fe.test-build\aim_speed_test.exe /link /OPT:REF /OPT:ICF || exit /b 1
++cl %FLAGS% mesh_safety_test.c /Fo.test-build\ /Fe.test-build\mesh_safety_test.exe || exit /b 1
++cl %FLAGS% noclip_regression_test.c /Fo.test-build\ /Fe.test-build\noclip_regression_test.exe /link user32.lib || exit /b 1
++cl %FLAGS% pose_snapshot_test.c /Fo.test-build\ /Fe.test-build\pose_snapshot_test.exe || exit /b 1
++cl %FLAGS% pose_cache_test.c /Fo.test-build\ /Fe.test-build\pose_cache_test.exe || exit /b 1
++pushd .test-build
++alignment_filter_test.exe || goto failed
++snapshot_alignment_test.exe || goto failed
++aim_speed_test.exe || goto failed
++mesh_safety_test.exe || goto failed
++noclip_regression_test.exe || goto failed
++pose_snapshot_test.exe || goto failed
++pose_cache_test.exe || goto failed
++popd
++echo ALL_REGRESSION_TESTS_PASSED
++exit /b 0
++:failed
++popd
++exit /b 1
++:setup
++call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul
++exit /b %errorlevel%
++:missing_compiler
++echo MSVC compiler unavailable. Run from an x64 Visual Studio developer prompt.
++exit /b 1
+diff --git a/snapshot_alignment_test.c b/snapshot_alignment_test.c
+new file mode 100644
+--- /dev/null
++++ b/snapshot_alignment_test.c
+@@ -0,0 +1,57 @@
++/* Exercise the actual render-time refresh with synthetic memory reads. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <mmsystem.h>
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#include "rr_game.h"
++#include "rr_mem.h"
++#include "rr_pose_rebase.h"
++#include "robrun_offsets.h"
++#pragma comment(lib, "winmm.lib")
++#define PL(p) ((p) >= 0x10000ULL && (p) < 0x7fffffffffffULL)
++static uint64_t g_world, g_cam_obj;
++static volatile LONG g_snapshot_epoch;
++/* Extracted verbatim by run_regression_tests.bat from the production source. */
++#include ".test-build/snapshot_refresh.c"
++static int reads, failures;
++static RR_V3 latest = {1, 0, 10};
++int rr_read(uint64_t address, void* output, size_t size) {
++    if (address != 0x20000 + RR_OFF_CTM_X || size != sizeof(latest)) return 0;
++    ++reads;
++    memcpy(output, &latest, size);
++    return 1;
++}
++#define CHECK(condition, label) do { \
++    int passed = !!(condition); failures += !passed; \
++    printf("[%s] %s\n", passed ? "PASS" : "FAIL", label); \
++} while (0)
++int main(void) {
++    static RR_PLAYER player;
++    g_world = 0x30000; g_cam_obj = 0x40000; g_snapshot_epoch = 1;
++    RR_CAMERA camera = {0};
++    camera.valid = 1; camera.scene_world = g_world;
++    camera.model_source = g_cam_obj; camera.scene_epoch = 1;
++    camera.sampled_at = timeGetTime();
++    player.valid = 1; player.render_transform = 0x20000;
++    player.pos = player.sampled_root = (RR_V3){.9f, 0, 10};
++    player.head = (RR_V3){.9f, 1.8f, 10};
++    player.mesh_bones = 1; player.nbones = 1;
++    player.bone[0][0] = .9f;
++    CHECK(!game_refresh_render_positions(&player, 1, &camera) && !reads && player.bone[0][0] == .9f,
++          "replicated root changes do not translate a measured world-space skeleton");
++    player.mesh_bones = 0; player.cham_valid = 1;
++    CHECK(!game_refresh_render_positions(&player, 1, &camera) && !reads,
++          "replicated root changes do not translate a measured skin palette");
++    player.cham_valid = 0;
++    /* A predicted fallback already moved beyond the raw root. Correct from its
++     * displayed position, so the raw-root delta is not applied a second time. */
++    player.pos.x = 1.1f; player.head.x = 1.1f; player.bone[0][0] = 1.1f;
++    CHECK(game_refresh_render_positions(&player, 1, &camera) == 1 && reads == 1 &&
++          fabsf(player.pos.x - 1) < .00001f && fabsf(player.head.x - 1) < .00001f &&
++          fabsf(player.bone[0][0] - 1) < .00001f,
++          "fallback root, head and estimated joints move together without double prediction");
++    printf("3 checks, %d failures\n", failures);
++    return failures != 0;
++}
